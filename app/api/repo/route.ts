@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
+import fs from 'fs/promises';
+import path from 'path';
 import { Type } from '@google/genai';
 import { ai } from '@/lib/gemini';
 import { RepoVideoProject } from '@/lib/video-types';
+import { ensureTopicDir, formatFactsMarkdown } from '@/lib/out-storage';
 
 const REPO_SEGMENT_RE = /^[A-Za-z0-9_.-]{1,100}$/;
 
@@ -284,6 +287,44 @@ export async function POST(req: NextRequest) {
       ctaSubtext: parsedJson.ctaSubtext || metaJson.homepage || `https://github.com/${owner}/${repo}`,
       scenes,
     };
+
+    // Persist all fetched repo data into out/repo-research/<TopicName>/
+    try {
+      const topicDir = await ensureTopicDir(project.meta.topicName);
+      await Promise.all([
+        fs.writeFile(path.join(topicDir, 'meta.json'), JSON.stringify(metaJson, null, 2), 'utf8'),
+        fs.writeFile(path.join(topicDir, 'README.md'), readmeText, 'utf8'),
+        fs.writeFile(
+          path.join(topicDir, 'facts.md'),
+          formatFactsMarkdown(
+            project.meta.fullName,
+            fetchedDate,
+            project.facts,
+            project.warnings
+          ),
+          'utf8'
+        ),
+        fs.writeFile(path.join(topicDir, 'project.json'), JSON.stringify(project, null, 2), 'utf8'),
+      ]);
+
+      // Best-effort save owner.png and card.png alongside repo research
+      const [ownerImgRes, cardImgRes] = await Promise.allSettled([
+        fetch(`https://github.com/${owner}.png`, { headers: { 'User-Agent': 'RepoReel-Studio' } }),
+        fetch(`https://opengraph.githubassets.com/1/${owner}/${repo}`, {
+          headers: { 'User-Agent': 'RepoReel-Studio' },
+        }),
+      ]);
+      if (ownerImgRes.status === 'fulfilled' && ownerImgRes.value.ok) {
+        const buf = Buffer.from(await ownerImgRes.value.arrayBuffer());
+        await fs.writeFile(path.join(topicDir, 'owner.png'), buf);
+      }
+      if (cardImgRes.status === 'fulfilled' && cardImgRes.value.ok) {
+        const buf = Buffer.from(await cardImgRes.value.arrayBuffer());
+        await fs.writeFile(path.join(topicDir, 'card.png'), buf);
+      }
+    } catch (persistErr) {
+      console.error('[api/repo] failed to persist out/ files:', persistErr);
+    }
 
     return NextResponse.json({ project });
   } catch (err) {

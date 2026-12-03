@@ -72,11 +72,43 @@ export function StudioWorkspace() {
   // Export state
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
+  const [exportStageLabel, setExportStageLabel] = useState('');
   const [exportMessage, setExportMessage] = useState<string | null>(null);
+  const [savedOutFiles, setSavedOutFiles] = useState<
+    Array<{ name: string; exists: boolean; sizeBytes: number }>
+  >([]);
 
   // Loaded media for Canvas renderer
   const mediaRef = useRef<LoadedMedia>({ ownerImg: null, cardImg: null });
   const [, setMediaTick] = useState(0);
+
+  const refreshOutFiles = useCallback(async (topicName: string) => {
+    try {
+      const res = await fetch(`/api/out/file?topic=${encodeURIComponent(topicName)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.files)) {
+        setSavedOutFiles(data.files);
+      }
+    } catch {
+      // ignore non-fatal listing error
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch(`/api/out/file?topic=${encodeURIComponent(project.meta.topicName)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data && Array.isArray(data.files)) {
+          setSavedOutFiles(data.files);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [project.meta.topicName]);
 
   useEffect(() => {
     const ownerImg = new Image();
@@ -160,6 +192,8 @@ export function StudioWorkspace() {
             body: JSON.stringify({
               text: scene.narration,
               voiceName: targetVoice,
+              topicName: project.meta.topicName,
+              sceneId: scene.id,
             }),
           });
           const data = await res.json();
@@ -176,6 +210,27 @@ export function StudioWorkspace() {
         audioBuffersRef.current = buffers;
         setSceneAudioBase64(newBase64);
         setSceneAudioDurations(newDurations);
+
+        // If all scenes are synthesized, merge and persist voice.mp3 to out/repo-research/<TopicName>/voice.mp3
+        const allReady = project.scenes.every((_, i) => Boolean(newBase64[i]));
+        if (allReady) {
+          setAudioProgressLabel(`Saving voice.mp3 to out/repo-research/${project.meta.topicName}/...`);
+          const saveRes = await fetch('/api/out/save-voice', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              topicName: project.meta.topicName,
+              scenes: project.scenes.map((s, i) => ({
+                id: s.id,
+                audioBase64: newBase64[i],
+              })),
+            }),
+          });
+          if (saveRes.ok) {
+            await refreshOutFiles(project.meta.topicName);
+          }
+        }
+
         return buffers;
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Voice synthesis failed';
@@ -186,7 +241,15 @@ export function StudioWorkspace() {
         setAudioProgressLabel('');
       }
     },
-    [ensureAudioContext, project.scenes, sceneAudioBase64, sceneAudioDurations, voiceName]
+    [
+      ensureAudioContext,
+      project.meta.topicName,
+      project.scenes,
+      refreshOutFiles,
+      sceneAudioBase64,
+      sceneAudioDurations,
+      voiceName,
+    ]
   );
 
   // Schedule audio + drive animation frames while playing
@@ -369,6 +432,7 @@ export function StudioWorkspace() {
       setSceneAudioDurations({});
       audioBuffersRef.current = {};
       setCurrentFrame(0);
+      await refreshOutFiles(data.project.meta.topicName);
     } catch (err) {
       setRepoError(err instanceof Error ? err.message : 'Failed to load repository');
     } finally {
@@ -404,6 +468,7 @@ export function StudioWorkspace() {
 
     setIsExporting(true);
     setExportProgress(0);
+    setExportStageLabel('');
 
     try {
       const offscreen = document.createElement('canvas');
@@ -496,21 +561,47 @@ export function StudioWorkspace() {
 
       recorder.stop();
       const blob = await recordingDone;
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${project.meta.topicName}-1080x1920.webm`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
 
-      setExportMessage(
-        `Exported ${project.meta.topicName}-1080x1920.webm (${(blob.size / (1024 * 1024)).toFixed(1)} MB)`
+      setExportStageLabel(
+        `Transcoding & saving out/repo-research/${project.meta.topicName}/video.mp4...`
       );
+
+      const formData = new FormData();
+      formData.append('topicName', project.meta.topicName);
+      formData.append('video', blob, `${project.meta.topicName}.webm`);
+
+      const saveRes = await fetch('/api/out/save-video', {
+        method: 'POST',
+        body: formData,
+      });
+      const saveData = await saveRes.json();
+
+      if (saveRes.ok && saveData.downloadUrl) {
+        const a = document.createElement('a');
+        a.href = saveData.downloadUrl;
+        a.download = `${project.meta.topicName}-video.mp4`;
+        a.click();
+        await refreshOutFiles(project.meta.topicName);
+        setExportMessage(
+          `Saved ${saveData.relativePath} (${(saveData.sizeBytes / (1024 * 1024)).toFixed(1)} MB)`
+        );
+      } else {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${project.meta.topicName}-1080x1920.webm`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        setExportMessage(
+          `Exported ${project.meta.topicName}-1080x1920.webm (${saveData.error || 'server MP4 save skipped'})`
+        );
+      }
     } catch (err) {
       setTtsError(err instanceof Error ? err.message : 'Video export failed');
     } finally {
       setIsExporting(false);
       setExportProgress(0);
+      setExportStageLabel('');
     }
   };
 
@@ -661,6 +752,32 @@ export function StudioWorkspace() {
                 <div>{project.warnings.join(' ')}</div>
               </div>
             )}
+
+            {/* Saved output directory status (unboxed typographic links) */}
+            <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-mono text-slate-400">
+                out/repo-research/{project.meta.topicName}/
+              </span>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono">
+                {savedOutFiles
+                  .filter((f) => ['facts.md', 'meta.json', 'README.md', 'voice.mp3', 'video.mp4'].includes(f.name))
+                  .map((f) =>
+                    f.exists ? (
+                      <a
+                        key={f.name}
+                        href={`/api/out/file?topic=${encodeURIComponent(project.meta.topicName)}&name=${encodeURIComponent(f.name)}`}
+                        className="text-teal-300 hover:text-teal-200 underline underline-offset-2"
+                      >
+                        {f.name}
+                      </a>
+                    ) : (
+                      <span key={f.name} className="text-slate-600">
+                        {f.name}
+                      </span>
+                    )
+                  )}
+              </div>
+            </div>
           </div>
 
           {/* Mobile Tabs */}
@@ -1037,6 +1154,7 @@ export function StudioWorkspace() {
             audioProgressLabel={audioProgressLabel}
             isExporting={isExporting}
             exportProgress={exportProgress}
+            exportStageLabel={exportStageLabel}
             channelName={channelName}
             hasAllAudio={hasAllAudio}
             onTogglePlay={handleTogglePlay}

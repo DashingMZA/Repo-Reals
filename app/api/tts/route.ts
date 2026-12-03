@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
+import fs from 'fs/promises';
+import path from 'path';
 import { ttsAi } from '@/lib/gemini';
+import { ensureTopicDir, sanitizeFileId } from '@/lib/out-storage';
 
 const ALLOWED_VOICES = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
 
@@ -16,6 +19,8 @@ export async function POST(req: NextRequest) {
     const text = typeof body?.text === 'string' ? body.text.trim() : '';
     const requestedVoice = typeof body?.voiceName === 'string' ? body.voiceName : 'Kore';
     const voiceName = ALLOWED_VOICES.has(requestedVoice) ? requestedVoice : 'Kore';
+    const topicName = typeof body?.topicName === 'string' ? body.topicName.trim() : '';
+    const sceneId = typeof body?.sceneId === 'string' ? body.sceneId.trim() : '';
     const style =
       typeof body?.style === 'string' && body.style.trim()
         ? body.style.trim()
@@ -60,6 +65,17 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         { error: 'Gemini TTS returned an empty audio payload.' },
         { status: 502 }
+      );
+    }
+
+    if (topicName && sceneId) {
+      const topicDir = await ensureTopicDir(topicName);
+      const safeSceneId = sanitizeFileId(sceneId);
+      const audioDir = path.join(topicDir, 'audio');
+      await fs.mkdir(audioDir, { recursive: true });
+      await fs.writeFile(
+        path.join(audioDir, `${safeSceneId}.wav`),
+        Buffer.from(base64Audio, 'base64')
       );
     }
 
