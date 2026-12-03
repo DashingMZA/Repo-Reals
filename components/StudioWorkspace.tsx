@@ -1,0 +1,1053 @@
+'use client';
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { motion } from 'motion/react';
+import {
+  AlertTriangle,
+  Check,
+  Code2,
+  Download,
+  ExternalLink,
+  FileText,
+  Film,
+  GitFork,
+  Loader2,
+  Mic,
+  Play,
+  RefreshCw,
+  Search,
+  Star,
+  Terminal,
+  Volume2,
+} from 'lucide-react';
+import { FPS, SENDCMS_PROJECT } from '@/lib/sendcms-preset';
+import { RepoVideoProject, VoiceName } from '@/lib/video-types';
+import {
+  LoadedMedia,
+  VIDEO_HEIGHT,
+  VIDEO_WIDTH,
+  computeTimeline,
+  renderVideoFrame,
+} from '@/lib/video-renderer';
+import { decodeWavBase64, scheduleSfxAtTime } from '@/lib/audio-engine';
+import { VideoPreviewStage } from './VideoPreviewStage';
+
+type WorkspaceTab = 'preview' | 'script' | 'facts' | 'setup';
+
+const VOICES: Array<{ id: VoiceName; tone: string }> = [
+  { id: 'Kore', tone: 'Balanced' },
+  { id: 'Puck', tone: 'Upbeat' },
+  { id: 'Charon', tone: 'Deep' },
+  { id: 'Fenrir', tone: 'Crisp' },
+  { id: 'Zephyr', tone: 'Warm' },
+];
+
+export function StudioWorkspace() {
+  const [project, setProject] = useState<RepoVideoProject>(SENDCMS_PROJECT);
+  const [repoInput, setRepoInput] = useState('https://github.com/DashingMZA/sendcms');
+  const [isLoadingRepo, setIsLoadingRepo] = useState(false);
+  const [repoError, setRepoError] = useState<string | null>(null);
+
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('script');
+  const [channelName, setChannelName] = useState('SENDCMS REEL');
+  const [voiceName, setVoiceName] = useState<VoiceName>('Kore');
+
+  // Audio cache per scene index
+  const [sceneAudioBase64, setSceneAudioBase64] = useState<Record<number, string>>({});
+  const [sceneAudioDurations, setSceneAudioDurations] = useState<Record<number, number>>({});
+  const audioBuffersRef = useRef<Record<number, AudioBuffer>>({});
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const activeNodesRef = useRef<AudioNode[]>([]);
+
+  const [isGeneratingAudio, setIsGeneratingAudio] = useState(false);
+  const [audioProgressLabel, setAudioProgressLabel] = useState('');
+  const [ttsError, setTtsError] = useState<string | null>(null);
+
+  // Playback state
+  const [currentFrame, setCurrentFrame] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackEpoch, setPlaybackEpoch] = useState(0);
+  const [isMuted, setIsMuted] = useState(false);
+
+  // Export state
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState(0);
+  const [exportMessage, setExportMessage] = useState<string | null>(null);
+
+  // Loaded media for Canvas renderer
+  const mediaRef = useRef<LoadedMedia>({ ownerImg: null, cardImg: null });
+  const [, setMediaTick] = useState(0);
+
+  useEffect(() => {
+    const ownerImg = new Image();
+    ownerImg.crossOrigin = 'anonymous';
+    ownerImg.onload = () => setMediaTick((t) => t + 1);
+    ownerImg.src = project.meta.ownerImageUrl;
+
+    const cardImg = new Image();
+    cardImg.crossOrigin = 'anonymous';
+    cardImg.onload = () => setMediaTick((t) => t + 1);
+    cardImg.src = project.meta.cardImageUrl;
+
+    mediaRef.current = { ownerImg, cardImg };
+  }, [project.meta.ownerImageUrl, project.meta.cardImageUrl]);
+
+  const timeline = useMemo(
+    () => computeTimeline(project, sceneAudioDurations),
+    [project, sceneAudioDurations]
+  );
+
+  const hasAllAudio = useMemo(
+    () => project.scenes.every((_, idx) => Boolean(sceneAudioBase64[idx])),
+    [project.scenes, sceneAudioBase64]
+  );
+
+  const totalWords = useMemo(
+    () =>
+      project.scenes.reduce(
+        (sum, s) => sum + s.narration.trim().split(/\s+/).filter(Boolean).length,
+        0
+      ),
+    [project.scenes]
+  );
+
+  const ensureAudioContext = useCallback(() => {
+    if (!audioCtxRef.current) {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      audioCtxRef.current = new AudioCtx();
+    }
+    if (audioCtxRef.current.state === 'suspended') {
+      void audioCtxRef.current.resume();
+    }
+    return audioCtxRef.current;
+  }, []);
+
+  const stopActiveAudio = useCallback(() => {
+    for (const node of activeNodesRef.current) {
+      try {
+        if ('stop' in node && typeof (node as AudioScheduledSourceNode).stop === 'function') {
+          (node as AudioScheduledSourceNode).stop();
+        }
+        node.disconnect();
+      } catch {
+        // already stopped
+      }
+    }
+    activeNodesRef.current = [];
+  }, []);
+
+  const synthesizeScenes = useCallback(
+    async (indices: number[], overrideVoice?: VoiceName): Promise<Record<number, AudioBuffer> | null> => {
+      const targetVoice = overrideVoice ?? voiceName;
+      const ctx = ensureAudioContext();
+      setIsGeneratingAudio(true);
+      setTtsError(null);
+
+      const newBase64: Record<number, string> = { ...sceneAudioBase64 };
+      const newDurations: Record<number, number> = { ...sceneAudioDurations };
+      const buffers: Record<number, AudioBuffer> = { ...audioBuffersRef.current };
+
+      try {
+        for (let step = 0; step < indices.length; step++) {
+          const idx = indices[step];
+          const scene = project.scenes[idx];
+          if (!scene) continue;
+          setAudioProgressLabel(`Synthesizing scene ${step + 1} of ${indices.length} (${scene.label})...`);
+
+          const res = await fetch('/api/tts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text: scene.narration,
+              voiceName: targetVoice,
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.audioBase64) {
+            throw new Error(data.error || `Failed to synthesize scene ${idx + 1}`);
+          }
+
+          const decoded = await decodeWavBase64(ctx, data.audioBase64);
+          newBase64[idx] = data.audioBase64;
+          newDurations[idx] = decoded.duration;
+          buffers[idx] = decoded;
+        }
+
+        audioBuffersRef.current = buffers;
+        setSceneAudioBase64(newBase64);
+        setSceneAudioDurations(newDurations);
+        return buffers;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Voice synthesis failed';
+        setTtsError(msg);
+        return null;
+      } finally {
+        setIsGeneratingAudio(false);
+        setAudioProgressLabel('');
+      }
+    },
+    [ensureAudioContext, project.scenes, sceneAudioBase64, sceneAudioDurations, voiceName]
+  );
+
+  // Schedule audio + drive animation frames while playing
+  const playStartTimeRef = useRef<number>(0);
+  const playStartFrameRef = useRef<number>(0);
+
+  const schedulePlaybackFromFrame = useCallback(
+    (startFrame: number, activeTimeline = timeline) => {
+      stopActiveAudio();
+      if (isMuted) return;
+
+      const ctx = ensureAudioContext();
+      const now = ctx.currentTime + 0.04;
+      const masterGain = ctx.createGain();
+      masterGain.gain.setValueAtTime(1, now);
+      masterGain.connect(ctx.destination);
+      activeNodesRef.current.push(masterGain);
+
+      // Schedule each scene's TTS AudioBuffer
+      for (const st of activeTimeline.scenes) {
+        const buffer = audioBuffersRef.current[st.index];
+        if (!buffer) continue;
+        const sceneEndFrame = st.startFrame + st.durationFrames;
+        if (sceneEndFrame <= startFrame) continue;
+
+        const offsetSec = Math.max(0, (startFrame - st.startFrame) / FPS);
+        const delaySec = Math.max(0, (st.startFrame - startFrame) / FPS);
+        if (offsetSec < buffer.duration) {
+          const src = ctx.createBufferSource();
+          src.buffer = buffer;
+          src.connect(masterGain);
+          src.start(now + delaySec, offsetSec);
+          activeNodesRef.current.push(src);
+        }
+      }
+
+      // Schedule SFX cues
+      for (const cue of activeTimeline.sfxCues) {
+        if (cue.frame < startFrame) continue;
+        const delaySec = (cue.frame - startFrame) / FPS;
+        scheduleSfxAtTime(ctx, masterGain, cue.sound, now + delaySec, cue.gain);
+      }
+    },
+    [ensureAudioContext, isMuted, stopActiveAudio, timeline]
+  );
+
+  useEffect(() => {
+    if (!isPlaying) return;
+    playStartTimeRef.current = performance.now();
+    playStartFrameRef.current = currentFrame;
+
+    let rafId = 0;
+    const tick = (nowMs: number) => {
+      const elapsedSec = (nowMs - playStartTimeRef.current) / 1000;
+      const nextFrame = Math.floor(playStartFrameRef.current + elapsedSec * FPS);
+
+      if (nextFrame >= timeline.totalFrames - 1) {
+        setCurrentFrame(timeline.totalFrames - 1);
+        setIsPlaying(false);
+        stopActiveAudio();
+        return;
+      }
+
+      setCurrentFrame(nextFrame);
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, playbackEpoch, timeline.totalFrames, stopActiveAudio]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleTogglePlay = async () => {
+    if (isPlaying) {
+      setIsPlaying(false);
+      stopActiveAudio();
+      return;
+    }
+
+    const startFrom = currentFrame >= timeline.totalFrames - 2 ? 0 : currentFrame;
+    if (startFrom !== currentFrame) {
+      setCurrentFrame(startFrom);
+    }
+
+    const missing = project.scenes
+      .map((_, i) => i)
+      .filter((i) => !audioBuffersRef.current[i]);
+
+    let updatedTimeline = timeline;
+    if (missing.length > 0) {
+      const buffers = await synthesizeScenes(missing);
+      if (!buffers) return;
+      const durMap: Record<number, number> = { ...sceneAudioDurations };
+      for (const [k, buf] of Object.entries(buffers)) {
+        durMap[Number(k)] = buf.duration;
+      }
+      updatedTimeline = computeTimeline(project, durMap);
+    }
+
+    schedulePlaybackFromFrame(startFrom, updatedTimeline);
+    setPlaybackEpoch((e) => e + 1);
+    setIsPlaying(true);
+  };
+
+  const handleSeekFrame = (frame: number) => {
+    setCurrentFrame(frame);
+    if (isPlaying) {
+      schedulePlaybackFromFrame(frame);
+      setPlaybackEpoch((e) => e + 1);
+    }
+  };
+
+  const handleReset = () => {
+    setIsPlaying(false);
+    stopActiveAudio();
+    setCurrentFrame(0);
+  };
+
+  const handleToggleMute = () => {
+    const nextMuted = !isMuted;
+    setIsMuted(nextMuted);
+    if (nextMuted) {
+      stopActiveAudio();
+    } else if (isPlaying) {
+      schedulePlaybackFromFrame(currentFrame);
+    }
+  };
+
+  const handleVoiceChange = (nextVoice: VoiceName) => {
+    setVoiceName(nextVoice);
+    setIsPlaying(false);
+    stopActiveAudio();
+    setSceneAudioBase64({});
+    setSceneAudioDurations({});
+    audioBuffersRef.current = {};
+  };
+
+  const handleUpdateSceneField = (
+    idx: number,
+    field: 'narration' | 'caption',
+    value: string
+  ) => {
+    setProject((prev) => ({
+      ...prev,
+      scenes: prev.scenes.map((s, i) => (i === idx ? { ...s, [field]: value } : s)),
+    }));
+    if (field === 'narration') {
+      // Clear cached audio for modified scene
+      setSceneAudioBase64((prev) => {
+        const copy = { ...prev };
+        delete copy[idx];
+        return copy;
+      });
+      delete audioBuffersRef.current[idx];
+    }
+  };
+
+  const handleLoadRepo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!repoInput.trim()) return;
+    setIsPlaying(false);
+    stopActiveAudio();
+    setIsLoadingRepo(true);
+    setRepoError(null);
+    setExportMessage(null);
+
+    try {
+      const res = await fetch('/api/repo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repoUrl: repoInput.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.project) {
+        throw new Error(data.error || 'Could not load repository');
+      }
+
+      setProject(data.project);
+      setChannelName(`${data.project.meta.repo.toUpperCase()} REEL`);
+      setSceneAudioBase64({});
+      setSceneAudioDurations({});
+      audioBuffersRef.current = {};
+      setCurrentFrame(0);
+    } catch (err) {
+      setRepoError(err instanceof Error ? err.message : 'Failed to load repository');
+    } finally {
+      setIsLoadingRepo(false);
+    }
+  };
+
+  const handleExportVideo = async () => {
+    if (isExporting) return;
+    setIsPlaying(false);
+    stopActiveAudio();
+    setExportMessage(null);
+
+    const missing = project.scenes
+      .map((_, i) => i)
+      .filter((i) => !audioBuffersRef.current[i]);
+
+    let activeTimeline = timeline;
+    if (missing.length > 0) {
+      const buffers = await synthesizeScenes(missing);
+      if (!buffers) return;
+      const durMap: Record<number, number> = { ...sceneAudioDurations };
+      for (const [k, buf] of Object.entries(buffers)) {
+        durMap[Number(k)] = buf.duration;
+      }
+      activeTimeline = computeTimeline(project, durMap);
+    }
+
+    if (typeof MediaRecorder === 'undefined') {
+      setTtsError('MediaRecorder video export is not supported in this browser.');
+      return;
+    }
+
+    setIsExporting(true);
+    setExportProgress(0);
+
+    try {
+      const offscreen = document.createElement('canvas');
+      offscreen.width = VIDEO_WIDTH;
+      offscreen.height = VIDEO_HEIGHT;
+      const ctx = offscreen.getContext('2d');
+      if (!ctx) throw new Error('Could not initialize 2D export context');
+
+      const audioCtx = ensureAudioContext();
+      const dest = audioCtx.createMediaStreamDestination();
+
+      const canvasStream = offscreen.captureStream(FPS);
+      const combinedStream = new MediaStream([
+        ...canvasStream.getVideoTracks(),
+        ...dest.stream.getAudioTracks(),
+      ]);
+
+      const mimeCandidates = [
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/webm',
+      ];
+      const mimeType =
+        mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
+
+      const recorder = new MediaRecorder(combinedStream, {
+        mimeType,
+        videoBitsPerSecond: 6_000_000,
+      });
+
+      const chunks: Blob[] = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunks.push(ev.data);
+      };
+
+      const recordingDone = new Promise<Blob>((resolve) => {
+        recorder.onstop = () => {
+          resolve(new Blob(chunks, { type: mimeType }));
+        };
+      });
+
+      const startAudioTime = audioCtx.currentTime + 0.08;
+      for (const st of activeTimeline.scenes) {
+        const buffer = audioBuffersRef.current[st.index];
+        if (!buffer) continue;
+        const src = audioCtx.createBufferSource();
+        src.buffer = buffer;
+        src.connect(dest);
+        src.start(startAudioTime + st.startFrame / FPS);
+      }
+
+      for (const cue of activeTimeline.sfxCues) {
+        scheduleSfxAtTime(
+          audioCtx,
+          dest,
+          cue.sound,
+          startAudioTime + cue.frame / FPS,
+          cue.gain
+        );
+      }
+
+      recorder.start(250);
+      const startMs = performance.now();
+
+      await new Promise<void>((resolve) => {
+        const step = (nowMs: number) => {
+          const elapsedSec = (nowMs - startMs) / 1000;
+          const frame = Math.min(
+            activeTimeline.totalFrames - 1,
+            Math.floor(elapsedSec * FPS)
+          );
+          renderVideoFrame(
+            ctx,
+            project,
+            activeTimeline,
+            frame,
+            channelName,
+            mediaRef.current
+          );
+          setExportProgress(frame / Math.max(1, activeTimeline.totalFrames - 1));
+
+          if (frame >= activeTimeline.totalFrames - 1) {
+            resolve();
+            return;
+          }
+          requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      });
+
+      recorder.stop();
+      const blob = await recordingDone;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${project.meta.topicName}-1080x1920.webm`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+
+      setExportMessage(
+        `Exported ${project.meta.topicName}-1080x1920.webm (${(blob.size / (1024 * 1024)).toFixed(1)} MB)`
+      );
+    } catch (err) {
+      setTtsError(err instanceof Error ? err.message : 'Video export failed');
+    } finally {
+      setIsExporting(false);
+      setExportProgress(0);
+    }
+  };
+
+  const navItems: Array<{ id: WorkspaceTab; label: string }> = [
+    { id: 'script', label: 'Script & Voice' },
+    { id: 'facts', label: 'Facts Sheet' },
+    { id: 'setup', label: 'Tech Setup' },
+    { id: 'preview', label: 'Stage Focus' },
+  ];
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#0B0F17] text-slate-100">
+      {/* Top Bar Contract: 3 zones separated by gap-8 */}
+      <header className="border-b border-slate-800/80 bg-[#0D131F]/90 px-6 py-3.5 flex items-center justify-between gap-8">
+        {/* Zone 1: Brand Wordmark */}
+        <a
+          href="#top"
+          className="text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+          style={{ fontFamily: 'var(--font-display)' }}
+        >
+          RepoReel
+        </a>
+
+        {/* Zone 2: Clean single-line navigation links */}
+        <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
+          {navItems.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveTab(item.id)}
+              className={`whitespace-nowrap shrink-0 pb-0.5 transition-colors cursor-pointer border-b-2 ${
+                activeTab === item.id
+                  ? 'text-teal-300 border-teal-400'
+                  : 'text-slate-400 border-transparent hover:text-slate-100'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+
+        {/* Zone 3: 1 Primary Action */}
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={handleExportVideo}
+            disabled={isGeneratingAudio || isExporting}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-950 bg-teal-400 rounded-lg hover:bg-teal-300 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {isExporting ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5" />
+            )}
+            {isExporting ? `Exporting ${Math.round(exportProgress * 100)}%` : 'Export Video'}
+          </button>
+        </div>
+      </header>
+
+      {/* Main Split Studio */}
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+        {/* Left / Main Workbench (7 cols) */}
+        <section
+          className={`${
+            activeTab === 'preview' ? 'hidden lg:flex lg:col-span-5' : 'lg:col-span-7'
+          } flex flex-col gap-6`}
+        >
+          {/* GitHub Repo Input Bar */}
+          <form
+            onSubmit={handleLoadRepo}
+            className="bg-[#111827] border border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-3"
+          >
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={repoInput}
+                onChange={(e) => setRepoInput(e.target.value)}
+                placeholder="https://github.com/owner/repo"
+                aria-label="GitHub repository URL"
+                className="w-full pl-10 pr-3 py-2.5 bg-[#0B0F17] border border-slate-800 rounded-lg text-sm font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-teal-400/70"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={isLoadingRepo}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {isLoadingRepo ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <RefreshCw className="w-4 h-4" />
+              )}
+              {isLoadingRepo ? 'Fetching Repo...' : 'Load Repo'}
+            </button>
+          </form>
+
+          {/* Repository Summary Strip (Zero-pill clean unboxed metadata) */}
+          <div className="bg-[#111827] border border-slate-800 rounded-xl p-5 flex flex-col gap-3">
+            <div className="flex flex-wrap items-baseline justify-between gap-4">
+              <h1
+                className="text-2xl font-bold text-white tracking-tight"
+                style={{ fontFamily: 'var(--font-display)', textWrap: 'balance' }}
+              >
+                {project.meta.fullName}
+              </h1>
+              <a
+                href={`https://github.com/${project.meta.fullName}`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 text-xs font-mono text-teal-300 hover:text-teal-200 whitespace-nowrap shrink-0"
+              >
+                github.com/{project.meta.fullName}
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            </div>
+
+            <p className="text-sm text-slate-300 leading-relaxed">{project.meta.description}</p>
+
+            {/* Unboxed metadata with typographic separators */}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400 font-mono tabular-nums pt-1 border-t border-slate-800/80">
+              <span className="inline-flex items-center gap-1 text-slate-200">
+                <Star className="w-3.5 h-3.5 text-amber-400" />
+                {project.meta.stars} stars
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1">
+                <GitFork className="w-3.5 h-3.5" />
+                {project.meta.forks} forks
+              </span>
+              {project.meta.language && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{project.meta.language}</span>
+                </>
+              )}
+              <span aria-hidden="true">·</span>
+              <span>{project.meta.license ? `${project.meta.license} License` : 'No License'}</span>
+              <span aria-hidden="true">·</span>
+              <span>{totalWords} spoken words</span>
+              <span aria-hidden="true">·</span>
+              <span>{(timeline.totalFrames / FPS).toFixed(1)}s total</span>
+            </div>
+
+            {project.warnings.length > 0 && (
+              <div className="mt-1 p-3 rounded-lg bg-amber-950/30 border border-amber-700/40 text-xs text-amber-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div>{project.warnings.join(' ')}</div>
+              </div>
+            )}
+          </div>
+
+          {/* Mobile Tabs */}
+          <div className="flex md:hidden items-center gap-1 p-1 bg-[#111827] border border-slate-800 rounded-lg overflow-x-auto">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeTab === item.id
+                    ? 'bg-slate-800 text-teal-300'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Error / Success Alerts */}
+          {(repoError || ttsError || exportMessage) && (
+            <div
+              className={`rounded-xl px-4 py-3 text-xs border flex items-center justify-between gap-3 ${
+                repoError || ttsError
+                  ? 'bg-rose-950/40 border-rose-800/60 text-rose-200'
+                  : 'bg-teal-950/40 border-teal-800/60 text-teal-200'
+              }`}
+            >
+              <span>{repoError || ttsError || exportMessage}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setRepoError(null);
+                  setTtsError(null);
+                  setExportMessage(null);
+                }}
+                className="text-xs underline shrink-0 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {/* TAB: Script & Voice */}
+          {activeTab !== 'facts' && activeTab !== 'setup' && (
+            <motion.div
+              key="script-tab"
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.18 }}
+              className="flex flex-col gap-5"
+            >
+              {/* Voice & Channel Bar */}
+              <div className="bg-[#111827] border border-slate-800 rounded-xl p-4 flex flex-col gap-4">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex flex-col gap-1">
+                    <span className="text-xs font-medium text-slate-400">
+                      Gemini TTS English Voice
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0B0F17] border border-slate-800 rounded-lg">
+                      {VOICES.map((v) => (
+                        <button
+                          key={v.id}
+                          type="button"
+                          onClick={() => handleVoiceChange(v.id)}
+                          className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            voiceName === v.id
+                              ? 'bg-teal-400 text-slate-950 font-semibold'
+                              : 'text-slate-400 hover:text-slate-100'
+                          }`}
+                        >
+                          {v.id} · {v.tone}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex items-end gap-3">
+                    <div className="flex flex-col gap-1">
+                      <label
+                        htmlFor="channel-badge-input"
+                        className="text-xs font-medium text-slate-400"
+                      >
+                        Top Badge Label
+                      </label>
+                      <input
+                        id="channel-badge-input"
+                        type="text"
+                        value={channelName}
+                        onChange={(e) => setChannelName(e.target.value)}
+                        className="px-3 py-1.5 bg-[#0B0F17] border border-slate-800 rounded-lg text-xs font-mono text-slate-100 w-36 focus:outline-none focus:border-teal-400/70"
+                      />
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => synthesizeScenes([0, 1, 2, 3, 4, 5])}
+                      disabled={isGeneratingAudio || isExporting}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {isGeneratingAudio ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Mic className="w-3.5 h-3.5 text-teal-400" />
+                      )}
+                      {hasAllAudio ? 'Regenerate All TTS' : 'Synthesize All 6 Scenes'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* 6 Scene Cards */}
+              <div className="flex flex-col gap-3">
+                {project.scenes.map((scene, idx) => {
+                  const st = timeline.scenes[idx];
+                  const isCurrent =
+                    currentFrame >= st.startFrame &&
+                    currentFrame < st.startFrame + st.durationFrames;
+                  const hasAudio = Boolean(sceneAudioBase64[idx]);
+                  const captionChunks = scene.caption
+                    .split('|')
+                    .map((c) => c.trim())
+                    .filter(Boolean);
+                  const maxChunkLen = Math.max(0, ...captionChunks.map((c) => c.length));
+
+                  return (
+                    <div
+                      key={scene.id}
+                      className={`bg-[#111827] border rounded-xl p-4 transition-colors ${
+                        isCurrent ? 'border-teal-400/60' : 'border-slate-800'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
+                        <button
+                          type="button"
+                          onClick={() => handleSeekFrame(st.startFrame)}
+                          className="text-left flex items-center gap-2.5 cursor-pointer group"
+                        >
+                          <span className="font-mono text-xs text-teal-400 tabular-nums">
+                            0{idx + 1}
+                          </span>
+                          <span className="text-sm font-semibold text-white group-hover:text-teal-300 transition-colors">
+                            {scene.label} — {scene.title}
+                          </span>
+                        </button>
+
+                        <div className="flex items-center gap-3 text-xs font-mono tabular-nums text-slate-400">
+                          <span>{(st.durationFrames / FPS).toFixed(1)}s</span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {hasAudio ? (
+                              <span className="inline-flex items-center gap-1 text-teal-300">
+                                <Check className="w-3.5 h-3.5" />
+                                WAV Ready
+                              </span>
+                            ) : (
+                              <span>Est. timing</span>
+                            )}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => synthesizeScenes([idx])}
+                            disabled={isGeneratingAudio}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-700 text-slate-200 hover:bg-slate-800 transition-colors disabled:opacity-50 cursor-pointer"
+                          >
+                            <Volume2 className="w-3 h-3" />
+                            {hasAudio ? 'Re-voice' : 'Voice'}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-3">
+                        <div className="flex flex-col gap-1.5">
+                          <label className="text-xs text-slate-400">
+                            English Narration ({scene.narration.trim().split(/\s+/).length} words)
+                          </label>
+                          <textarea
+                            rows={3}
+                            value={scene.narration}
+                            onChange={(e) =>
+                              handleUpdateSceneField(idx, 'narration', e.target.value)
+                            }
+                            className="w-full p-2.5 rounded-lg bg-[#0B0F17] border border-slate-800 text-xs text-slate-200 leading-relaxed focus:outline-none focus:border-teal-400/70"
+                          />
+                        </div>
+
+                        <div className="flex flex-col gap-1.5">
+                          <label className="text-xs text-slate-400 flex items-center justify-between">
+                            <span>Subtitle Chunks (`|` split)</span>
+                            <span
+                              className={`font-mono tabular-nums ${
+                                maxChunkLen > 45 ? 'text-amber-400' : 'text-slate-400'
+                              }`}
+                            >
+                              max {maxChunkLen}/45 chars
+                            </span>
+                          </label>
+                          <textarea
+                            rows={3}
+                            value={scene.caption}
+                            onChange={(e) =>
+                              handleUpdateSceneField(idx, 'caption', e.target.value)
+                            }
+                            className="w-full p-2.5 rounded-lg bg-[#0B0F17] border border-slate-800 text-xs font-mono text-slate-200 leading-relaxed focus:outline-none focus:border-teal-400/70"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </motion.div>
+          )}
+
+          {/* TAB: Grounded Facts Sheet */}
+          {activeTab === 'facts' && (
+            <motion.div
+              key="facts-tab"
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.18 }}
+              className="bg-[#111827] border border-slate-800 rounded-xl overflow-hidden"
+            >
+              <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-teal-400" />
+                  <h2 className="text-sm font-semibold text-white">
+                    Grounded Repository Facts ({project.facts.length} verified rows)
+                  </h2>
+                </div>
+                <span className="text-xs font-mono text-slate-400">
+                  Fetched {project.meta.fetchedDate}
+                </span>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-xs text-slate-400">
+                      <th className="py-3 px-5 font-medium">Fact</th>
+                      <th className="py-3 px-5 font-medium">Verified Detail</th>
+                      <th className="py-3 px-5 font-medium text-right">Source</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70 text-xs">
+                    {project.facts.map((row, idx) => (
+                      <tr key={idx} className="hover:bg-slate-800/30 transition-colors">
+                        <td className="py-3 px-5 font-semibold text-slate-100 whitespace-nowrap">
+                          {row.fact}
+                        </td>
+                        <td className="py-3 px-5 text-slate-300 leading-relaxed">{row.detail}</td>
+                        <td className="py-3 px-5 text-right font-mono text-teal-300 whitespace-nowrap">
+                          {row.source}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </motion.div>
+          )}
+
+          {/* TAB: Technical Setup & Features */}
+          {activeTab === 'setup' && (
+            <motion.div
+              key="setup-tab"
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.18 }}
+              className="flex flex-col gap-5"
+            >
+              <div className="bg-[#111827] border border-slate-800 rounded-xl p-5 flex flex-col gap-4">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Terminal className="w-4 h-4 text-teal-400" />
+                    <h2 className="text-sm font-semibold text-white">
+                      Self-Hosting Quick Start Commands
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleSeekFrame(timeline.scenes[3]?.startFrame ?? 0)}
+                    className="inline-flex items-center gap-1.5 text-xs text-teal-300 hover:text-teal-200 cursor-pointer"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    Jump to Scene 04
+                  </button>
+                </div>
+
+                <pre className="p-4 rounded-lg bg-[#0B0F17] border border-slate-800 text-xs font-mono text-slate-200 overflow-x-auto leading-6">
+                  {project.setupCommands.map((cmd) => `$ ${cmd}`).join('\n')}
+                </pre>
+              </div>
+
+              <div className="bg-[#111827] border border-slate-800 rounded-xl p-5 flex flex-col gap-4">
+                <div className="flex items-center gap-2">
+                  <Code2 className="w-4 h-4 text-sky-400" />
+                  <h2 className="text-sm font-semibold text-white">
+                    Site Embed Snippet & Architecture
+                  </h2>
+                </div>
+
+                <pre className="p-4 rounded-lg bg-[#0B0F17] border border-slate-800 text-xs font-mono text-sky-200 overflow-x-auto leading-6">
+                  {project.embedSnippet.join('\n')}
+                </pre>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  {project.techStack.map((item, idx) => (
+                    <div
+                      key={idx}
+                      className="p-3.5 rounded-lg bg-[#0B0F17] border border-slate-800 flex items-center justify-between gap-3"
+                    >
+                      <span className="text-xs font-mono text-slate-400">{item.layer}</span>
+                      <span className="text-xs font-semibold text-slate-100 text-right">
+                        {item.tech}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="bg-[#111827] border border-slate-800 rounded-xl p-5 flex flex-col gap-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Film className="w-4 h-4 text-teal-400" />
+                    <h2 className="text-sm font-semibold text-white">
+                      Highlighted Features in Scene 05
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleSeekFrame(timeline.scenes[4]?.startFrame ?? 0)}
+                    className="inline-flex items-center gap-1.5 text-xs text-teal-300 hover:text-teal-200 cursor-pointer"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    Jump to Scene 05
+                  </button>
+                </div>
+
+                <div className="divide-y divide-slate-800">
+                  {project.features.map((feat, idx) => (
+                    <div key={idx} className="py-3 first:pt-1 last:pb-1 flex flex-col gap-1">
+                      <div className="flex items-center gap-2 text-xs">
+                        <span className="font-mono text-teal-400">0{idx + 1}</span>
+                        <span className="font-semibold text-white">{feat.title}</span>
+                        <span aria-hidden="true" className="text-slate-500">
+                          ·
+                        </span>
+                        <span className="text-slate-400">{feat.tag}</span>
+                      </div>
+                      <p className="text-xs text-slate-300">{feat.detail}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </section>
+
+        {/* Right Sticky 9:16 Stage (5 cols, or centered 12 cols on Stage Focus) */}
+        <aside
+          className={`${
+            activeTab === 'preview' ? 'lg:col-span-7' : 'lg:col-span-5'
+          } lg:sticky lg:top-6 flex flex-col items-center`}
+        >
+          <VideoPreviewStage
+            project={project}
+            timeline={timeline}
+            currentFrame={currentFrame}
+            isPlaying={isPlaying}
+            isMuted={isMuted}
+            isGeneratingAudio={isGeneratingAudio}
+            audioProgressLabel={audioProgressLabel}
+            isExporting={isExporting}
+            exportProgress={exportProgress}
+            channelName={channelName}
+            hasAllAudio={hasAllAudio}
+            onTogglePlay={handleTogglePlay}
+            onSeekFrame={handleSeekFrame}
+            onReset={handleReset}
+            onToggleMute={handleToggleMute}
+            onExportVideo={handleExportVideo}
+            mediaRef={mediaRef}
+          />
+        </aside>
+      </main>
+    </div>
+  );
+}

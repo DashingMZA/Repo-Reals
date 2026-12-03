@@ -1,0 +1,8 @@
+{
+  "name": "RepoReel — SendCMS Video Studio",
+  "description": "Vertical 1080x1920 GitHub repository video generator with Gemini TTS voiceover, grounded facts extraction, and browser video export, preloaded for DashingMZA/sendcms.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
