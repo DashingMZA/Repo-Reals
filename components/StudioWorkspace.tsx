@@ -99,16 +99,52 @@ export function StudioWorkspace() {
     let cancelled = false;
     fetch(`/api/out/file?topic=${encodeURIComponent(project.meta.topicName)}`)
       .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!cancelled && data && Array.isArray(data.files)) {
+      .then(async (data) => {
+        if (cancelled || !data) return;
+        if (Array.isArray(data.files)) {
           setSavedOutFiles(data.files);
+        }
+        const cachedIds: string[] = Array.isArray(data.cachedScenes) ? data.cachedScenes : [];
+        if (cachedIds.length === 0) return;
+
+        const offlineCtx = new OfflineAudioContext(1, 1, 24000);
+        const loadedBase64: Record<number, string> = {};
+        const loadedDurations: Record<number, number> = {};
+        const loadedBuffers: Record<number, AudioBuffer> = {};
+
+        for (let i = 0; i < project.scenes.length; i++) {
+          const s = project.scenes[i];
+          if (!cachedIds.includes(s.id)) continue;
+          try {
+            const wavRes = await fetch(
+              `/api/out/file?topic=${encodeURIComponent(project.meta.topicName)}&name=${encodeURIComponent(`audio/${s.id}.wav`)}`
+            );
+            if (!wavRes.ok) continue;
+            const arrBuf = await wavRes.arrayBuffer();
+            const bytes = new Uint8Array(arrBuf);
+            let bin = '';
+            for (let b = 0; b < bytes.length; b++) bin += String.fromCharCode(bytes[b]);
+            const b64 = btoa(bin);
+            const decoded = await offlineCtx.decodeAudioData(arrBuf.slice(0));
+            loadedBase64[i] = b64;
+            loadedDurations[i] = decoded.duration;
+            loadedBuffers[i] = decoded;
+          } catch {
+            // ignore corrupted cached wav
+          }
+        }
+
+        if (!cancelled && Object.keys(loadedBuffers).length > 0) {
+          audioBuffersRef.current = { ...audioBuffersRef.current, ...loadedBuffers };
+          setSceneAudioBase64((prev) => ({ ...loadedBase64, ...prev }));
+          setSceneAudioDurations((prev) => ({ ...loadedDurations, ...prev }));
         }
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [project.meta.topicName]);
+  }, [project.meta.topicName, project.scenes]);
 
   useEffect(() => {
     const ownerImg = new Image();
@@ -169,7 +205,11 @@ export function StudioWorkspace() {
   }, []);
 
   const synthesizeScenes = useCallback(
-    async (indices: number[], overrideVoice?: VoiceName): Promise<Record<number, AudioBuffer> | null> => {
+    async (
+      indices: number[],
+      overrideVoice?: VoiceName,
+      force = false
+    ): Promise<Record<number, AudioBuffer> | null> => {
       const targetVoice = overrideVoice ?? voiceName;
       const ctx = ensureAudioContext();
       setIsGeneratingAudio(true);
@@ -180,6 +220,42 @@ export function StudioWorkspace() {
       const buffers: Record<number, AudioBuffer> = { ...audioBuffersRef.current };
 
       try {
+        // Use 1 single batch TTS call when synthesizing multiple scenes to save API quota (6x fewer requests)
+        if (indices.length > 1 && indices.length === project.scenes.length) {
+          setAudioProgressLabel('Synthesizing full 6-scene English voiceover (1 batch call)...');
+          const res = await fetch('/api/tts/batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              topicName: project.meta.topicName,
+              voiceName: targetVoice,
+              force,
+              scenes: project.scenes.map((s) => ({ id: s.id, text: s.narration })),
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok || !Array.isArray(data.scenes)) {
+            throw new Error(data.error || 'Batch TTS synthesis failed');
+          }
+
+          for (let i = 0; i < project.scenes.length; i++) {
+            const match = data.scenes.find(
+              (item: { id: string; audioBase64: string }) => item.id === project.scenes[i].id
+            );
+            if (!match?.audioBase64) continue;
+            const decoded = await decodeWavBase64(ctx, match.audioBase64);
+            newBase64[i] = match.audioBase64;
+            newDurations[i] = decoded.duration;
+            buffers[i] = decoded;
+          }
+
+          audioBuffersRef.current = buffers;
+          setSceneAudioBase64(newBase64);
+          setSceneAudioDurations(newDurations);
+          await refreshOutFiles(project.meta.topicName);
+          return buffers;
+        }
+
         for (let step = 0; step < indices.length; step++) {
           const idx = indices[step];
           const scene = project.scenes[idx];
@@ -194,6 +270,7 @@ export function StudioWorkspace() {
               voiceName: targetVoice,
               topicName: project.meta.topicName,
               sceneId: scene.id,
+              force,
             }),
           });
           const data = await res.json();
@@ -211,7 +288,6 @@ export function StudioWorkspace() {
         setSceneAudioBase64(newBase64);
         setSceneAudioDurations(newDurations);
 
-        // If all scenes are synthesized, merge and persist voice.mp3 to out/repo-research/<TopicName>/voice.mp3
         const allReady = project.scenes.every((_, i) => Boolean(newBase64[i]));
         if (allReady) {
           setAudioProgressLabel(`Saving voice.mp3 to out/repo-research/${project.meta.topicName}/...`);
@@ -338,14 +414,15 @@ export function StudioWorkspace() {
       .filter((i) => !audioBuffersRef.current[i]);
 
     let updatedTimeline = timeline;
-    if (missing.length > 0) {
+    if (missing.length > 0 && !ttsError) {
       const buffers = await synthesizeScenes(missing);
-      if (!buffers) return;
-      const durMap: Record<number, number> = { ...sceneAudioDurations };
-      for (const [k, buf] of Object.entries(buffers)) {
-        durMap[Number(k)] = buf.duration;
+      if (buffers) {
+        const durMap: Record<number, number> = { ...sceneAudioDurations };
+        for (const [k, buf] of Object.entries(buffers)) {
+          durMap[Number(k)] = buf.duration;
+        }
+        updatedTimeline = computeTimeline(project, durMap);
       }
-      updatedTimeline = computeTimeline(project, durMap);
     }
 
     schedulePlaybackFromFrame(startFrom, updatedTimeline);
@@ -440,6 +517,16 @@ export function StudioWorkspace() {
     }
   };
 
+  const handlePlayVisualOnly = () => {
+    const startFrom = currentFrame >= timeline.totalFrames - 2 ? 0 : currentFrame;
+    if (startFrom !== currentFrame) {
+      setCurrentFrame(startFrom);
+    }
+    schedulePlaybackFromFrame(startFrom, timeline);
+    setPlaybackEpoch((e) => e + 1);
+    setIsPlaying(true);
+  };
+
   const handleExportVideo = async () => {
     if (isExporting) return;
     setIsPlaying(false);
@@ -451,14 +538,16 @@ export function StudioWorkspace() {
       .filter((i) => !audioBuffersRef.current[i]);
 
     let activeTimeline = timeline;
-    if (missing.length > 0) {
+    if (missing.length > 0 && !ttsError) {
       const buffers = await synthesizeScenes(missing);
-      if (!buffers) return;
-      const durMap: Record<number, number> = { ...sceneAudioDurations };
-      for (const [k, buf] of Object.entries(buffers)) {
-        durMap[Number(k)] = buf.duration;
+      if (buffers) {
+        const durMap: Record<number, number> = { ...sceneAudioDurations };
+        for (const [k, buf] of Object.entries(buffers)) {
+          durMap[Number(k)] = buf.duration;
+        }
+        activeTimeline = computeTimeline(project, durMap);
       }
-      activeTimeline = computeTimeline(project, durMap);
+      // If TTS returned quota error, continue exporting visual + SFX video instead of blocking
     }
 
     if (typeof MediaRecorder === 'undefined') {
@@ -801,24 +890,35 @@ export function StudioWorkspace() {
           {/* Error / Success Alerts */}
           {(repoError || ttsError || exportMessage) && (
             <div
-              className={`rounded-xl px-4 py-3 text-xs border flex items-center justify-between gap-3 ${
+              className={`rounded-xl px-4 py-3 text-xs border flex flex-wrap items-center justify-between gap-3 ${
                 repoError || ttsError
                   ? 'bg-rose-950/40 border-rose-800/60 text-rose-200'
                   : 'bg-teal-950/40 border-teal-800/60 text-teal-200'
               }`}
             >
-              <span>{repoError || ttsError || exportMessage}</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setRepoError(null);
-                  setTtsError(null);
-                  setExportMessage(null);
-                }}
-                className="text-xs underline shrink-0 cursor-pointer"
-              >
-                Dismiss
-              </button>
+              <span className="flex-1 min-w-[220px]">{repoError || ttsError || exportMessage}</span>
+              <div className="flex items-center gap-3 shrink-0">
+                {ttsError && (
+                  <button
+                    type="button"
+                    onClick={handlePlayVisualOnly}
+                    className="px-2.5 py-1 rounded-md bg-teal-400 text-slate-950 font-semibold hover:bg-teal-300 transition-colors cursor-pointer"
+                  >
+                    Play Visual + SFX
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRepoError(null);
+                    setTtsError(null);
+                    setExportMessage(null);
+                  }}
+                  className="text-xs underline shrink-0 cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           )}
 
@@ -875,7 +975,7 @@ export function StudioWorkspace() {
 
                     <button
                       type="button"
-                      onClick={() => synthesizeScenes([0, 1, 2, 3, 4, 5])}
+                      onClick={() => synthesizeScenes([0, 1, 2, 3, 4, 5], undefined, hasAllAudio)}
                       disabled={isGeneratingAudio || isExporting}
                       className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
                     >
@@ -940,7 +1040,7 @@ export function StudioWorkspace() {
                           </span>
                           <button
                             type="button"
-                            onClick={() => synthesizeScenes([idx])}
+                            onClick={() => synthesizeScenes([idx], undefined, hasAudio)}
                             disabled={isGeneratingAudio}
                             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-700 text-slate-200 hover:bg-slate-800 transition-colors disabled:opacity-50 cursor-pointer"
                           >

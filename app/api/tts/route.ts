@@ -2,9 +2,50 @@ import { NextRequest, NextResponse } from 'next/server';
 import fs from 'fs/promises';
 import path from 'path';
 import { ttsAi } from '@/lib/gemini';
-import { ensureTopicDir, sanitizeFileId } from '@/lib/out-storage';
+import { ensureTopicDir, getTopicDir, sanitizeFileId } from '@/lib/out-storage';
 
 const ALLOWED_VOICES = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
+
+function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.toLowerCase().includes('quota');
+}
+
+async function generateWithModel(
+  model: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts',
+  text: string,
+  style: string,
+  voiceName: string
+): Promise<string> {
+  const response = await ttsAi.models.generateContent({
+    model,
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            text,
+            speechMetadata: { style },
+          },
+        ],
+      },
+    ],
+    config: {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName },
+        },
+      },
+    },
+  });
+
+  const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+  if (!base64Audio) {
+    throw new Error(`${model} returned an empty audio payload.`);
+  }
+  return base64Audio;
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -21,6 +62,7 @@ export async function POST(req: NextRequest) {
     const voiceName = ALLOWED_VOICES.has(requestedVoice) ? requestedVoice : 'Kore';
     const topicName = typeof body?.topicName === 'string' ? body.topicName.trim() : '';
     const sceneId = typeof body?.sceneId === 'string' ? body.sceneId.trim() : '';
+    const force = Boolean(body?.force);
     const style =
       typeof body?.style === 'string' && body.style.trim()
         ? body.style.trim()
@@ -33,39 +75,51 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const response = await ttsAi.models.generateContent({
-      model: 'gemini-3.8-flash-lite-tts',
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              text,
-              speechMetadata: {
-                style,
-              },
-            },
-          ],
-        },
-      ],
-      config: {
-        responseModalities: ['AUDIO'],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: {
-              voiceName,
-            },
-          },
-        },
-      },
-    });
+    // Serve disk-cached WAV if already synthesized and not forced
+    if (!force && topicName && sceneId) {
+      try {
+        const safeId = sanitizeFileId(sceneId);
+        const cachedPath = path.join(getTopicDir(topicName), 'audio', `${safeId}.wav`);
+        const cachedBuf = await fs.readFile(cachedPath);
+        if (cachedBuf.length > 44) {
+          return NextResponse.json({
+            audioBase64: cachedBuf.toString('base64'),
+            mimeType: 'audio/wav',
+            voiceName,
+            cached: true,
+          });
+        }
+      } catch {
+        // Cache miss — proceed to Gemini TTS
+      }
+    }
 
-    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    if (!base64Audio) {
-      return NextResponse.json(
-        { error: 'Gemini TTS returned an empty audio payload.' },
-        { status: 502 }
-      );
+    let base64Audio = '';
+    let modelUsed: string = 'gemini-3.8-flash-lite-tts';
+
+    try {
+      base64Audio = await generateWithModel('gemini-3.8-flash-lite-tts', text, style, voiceName);
+    } catch (primaryErr) {
+      if (!isQuotaError(primaryErr)) {
+        throw primaryErr;
+      }
+      // Try secondary TTS model quota before surfacing 429
+      try {
+        modelUsed = 'gemini-3.8-flash-tts';
+        base64Audio = await generateWithModel('gemini-3.8-flash-tts', text, style, voiceName);
+      } catch (fallbackErr) {
+        if (isQuotaError(fallbackErr)) {
+          return NextResponse.json(
+            {
+              code: 'QUOTA_EXCEEDED',
+              error:
+                'Gemini TTS Free Tier daily quota reached. Select a billing-enabled API key in Settings > Secrets to increase your quota, or preview the video with SFX.',
+            },
+            { status: 429 }
+          );
+        }
+        throw fallbackErr;
+      }
     }
 
     if (topicName && sceneId) {
@@ -79,15 +133,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Unary Gemini 3.8 TTS returns a complete 24kHz mono 16-bit WAV file (with RIFF header)
     return NextResponse.json({
       audioBase64: base64Audio,
       mimeType: 'audio/wav',
       voiceName,
+      modelUsed,
+      cached: false,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'TTS generation failed';
-    console.error('[api/tts] error:', message);
+    console.warn('[api/tts] error:', message);
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }

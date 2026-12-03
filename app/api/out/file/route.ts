@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import fs from 'fs/promises';
 import path from 'path';
-import { getTopicDir, sanitizeTopicName } from '@/lib/out-storage';
+import { getTopicDir, sanitizeFileId, sanitizeTopicName } from '@/lib/out-storage';
 
 const ALLOWED_FILES: Record<string, string> = {
   'voice.mp3': 'audio/mpeg',
@@ -29,10 +29,36 @@ export async function GET(req: NextRequest) {
           entries.push({ name, exists: false, sizeBytes: 0 });
         }
       }
+
+      let cachedScenes: string[] = [];
+      try {
+        const audioFiles = await fs.readdir(path.join(topicDir, 'audio'));
+        cachedScenes = audioFiles
+          .filter((f) => f.endsWith('.wav') && f !== 'master_full.wav')
+          .map((f) => f.replace(/\.wav$/, ''));
+      } catch {
+        cachedScenes = [];
+      }
+
       return NextResponse.json({
         topicName,
         directory: `out/repo-research/${topicName}`,
         files: entries,
+        cachedScenes,
+      });
+    }
+
+    // Allow fetching cached per-scene WAVs from out/repo-research/<TopicName>/audio/<sceneId>.wav
+    if (fileName.startsWith('audio/') && fileName.endsWith('.wav')) {
+      const rawId = fileName.slice('audio/'.length, -'.wav'.length);
+      const safeId = sanitizeFileId(rawId);
+      const wavData = await fs.readFile(path.join(topicDir, 'audio', `${safeId}.wav`));
+      return new NextResponse(wavData, {
+        status: 200,
+        headers: {
+          'Content-Type': 'audio/wav',
+          'Cache-Control': 'no-store',
+        },
       });
     }
 
