@@ -36,6 +36,7 @@ interface VideoPreviewStageProps {
   exportStageLabel: string;
   channelName: string;
   hasAllAudio: boolean;
+  mediaVersion: number;
   onTogglePlay: () => void;
   onSeekFrame: (frame: number) => void;
   onReset: () => void;
@@ -57,6 +58,7 @@ export function VideoPreviewStage({
   exportStageLabel,
   channelName,
   hasAllAudio,
+  mediaVersion,
   onTogglePlay,
   onSeekFrame,
   onReset,
@@ -78,7 +80,7 @@ export function VideoPreviewStage({
     if (!ctx) return;
 
     renderVideoFrame(ctx, project, timeline, currentFrame, channelName, mediaRef.current);
-  }, [project, timeline, currentFrame, channelName, mediaRef]);
+  }, [project, timeline, currentFrame, channelName, mediaRef, mediaVersion]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -139,11 +141,12 @@ export function VideoPreviewStage({
 
   return (
     <div
+      id="video-stage"
       ref={stageContainerRef}
       className={
         isFullscreen
-          ? 'fixed inset-0 z-50 bg-[#05080F] flex flex-col items-center justify-between p-4 sm:p-6 gap-4'
-          : 'flex flex-col items-center justify-between h-full w-full gap-4'
+          ? 'fixed inset-0 z-50 bg-[#05080F] flex flex-col items-center justify-between p-3 sm:p-6 gap-3'
+          : 'flex flex-col items-center justify-between h-full w-full min-w-0 gap-4'
       }
     >
       {/* 9:16 Vertical Canvas Frame */}
@@ -152,7 +155,7 @@ export function VideoPreviewStage({
           className="relative rounded-2xl overflow-hidden border border-slate-700/70 bg-[#070e19] shadow-2xl"
           style={{
             aspectRatio: '9 / 16',
-            height: isFullscreen ? 'calc(100vh - 170px)' : 'min(68vh, 660px)',
+            height: isFullscreen ? 'calc(100vh - 220px)' : 'min(64vh, 620px)',
             maxWidth: '100%',
           }}
         >
@@ -191,18 +194,18 @@ export function VideoPreviewStage({
         </div>
       </div>
 
-      {/* Transport & Scrubber Bar */}
+      {/* Transport, Scrubber & Export Dock (fully responsive, zero overflow) */}
       <div
         className={`w-full ${
-          isFullscreen ? 'max-w-[640px]' : 'max-w-[440px]'
-        } bg-[#111827] border border-slate-800 rounded-xl p-4 flex flex-col gap-3`}
+          isFullscreen ? 'max-w-[560px]' : 'max-w-[440px]'
+        } bg-[#111827] border border-slate-800 rounded-xl p-3.5 sm:p-4 flex flex-col gap-3`}
       >
-        <div className="flex items-center justify-between text-xs text-slate-400">
-          <span className="font-mono tabular-nums text-slate-200">
+        <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+          <span className="font-mono tabular-nums text-slate-200 whitespace-nowrap">
             Scene 0{(activeScene?.index ?? 0) + 1} / 0{project.scenes.length}
           </span>
-          <span className="font-mono tabular-nums">
-            {currentSec}s / {totalSec}s · 1080x1920 · 30fps
+          <span className="font-mono tabular-nums whitespace-nowrap">
+            {currentSec}s / {totalSec}s <span className="hidden sm:inline">· 1080x1920</span> · 30fps
           </span>
         </div>
 
@@ -216,25 +219,26 @@ export function VideoPreviewStage({
           className="w-full accent-teal-400 cursor-pointer h-1.5 bg-slate-800 rounded-lg"
         />
 
-        <div className="flex items-center justify-between gap-2 pt-1">
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onTogglePlay}
-              disabled={isGeneratingAudio || isExporting}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-teal-400 text-slate-950 font-semibold text-xs hover:bg-teal-300 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-              {isPlaying ? 'Pause' : hasAllAudio ? 'Play Video' : 'Generate Voice & Play'}
-            </button>
+        {/* Playback + Utility Icons */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+          <button
+            type="button"
+            onClick={onTogglePlay}
+            disabled={isGeneratingAudio || isExporting}
+            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-teal-400 text-slate-950 font-semibold text-xs hover:bg-teal-300 transition-colors disabled:opacity-50 whitespace-nowrap cursor-pointer min-h-[40px]"
+          >
+            {isPlaying ? <Pause className="w-4 h-4 shrink-0" /> : <Play className="w-4 h-4 shrink-0" />}
+            <span>{isPlaying ? 'Pause' : hasAllAudio ? 'Play Video' : 'Generate Voice & Play'}</span>
+          </button>
 
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={onReset}
               disabled={isGeneratingAudio || isExporting}
               title="Reset to frame 0"
               aria-label="Reset to frame 0"
-              className="p-2 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-50 cursor-pointer"
+              className="p-2.5 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-50 cursor-pointer"
             >
               <RotateCcw className="w-4 h-4" />
             </button>
@@ -244,43 +248,52 @@ export function VideoPreviewStage({
               onClick={onToggleMute}
               title={isMuted ? 'Unmute audio' : 'Mute audio'}
               aria-label={isMuted ? 'Unmute audio' : 'Mute audio'}
-              className="p-2 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors cursor-pointer"
+              className="p-2.5 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors cursor-pointer"
             >
               {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
             </button>
-          </div>
 
-          <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={handleToggleFullscreen}
               title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen preview'}
               aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen preview'}
-              className="p-2 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors cursor-pointer"
+              className="p-2.5 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors cursor-pointer"
             >
               {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
             </button>
+
             <button
               type="button"
               onClick={handleDownloadStill}
               disabled={isExporting}
               title="Save current frame PNG"
               aria-label="Save current frame PNG"
-              className="p-2 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-50 cursor-pointer"
+              className="p-2.5 rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white transition-colors disabled:opacity-50 cursor-pointer"
             >
               <Camera className="w-4 h-4" />
             </button>
-            <button
-              type="button"
-              onClick={onExportVideo}
-              disabled={isGeneratingAudio || isExporting}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700 bg-slate-800/70 text-slate-100 text-xs font-medium hover:bg-slate-700 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Save MP4
-            </button>
           </div>
         </div>
+
+        {/* Dedicated Bottom Export / Save MP4 Button */}
+        <button
+          type="button"
+          onClick={onExportVideo}
+          disabled={isGeneratingAudio || isExporting}
+          className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border border-slate-700 bg-slate-800/80 text-slate-100 text-xs font-semibold hover:bg-slate-700 transition-colors disabled:opacity-50 cursor-pointer min-h-[40px]"
+        >
+          {isExporting ? (
+            <Loader2 className="w-4 h-4 animate-spin text-teal-400" />
+          ) : (
+            <Download className="w-4 h-4 text-teal-400" />
+          )}
+          <span>
+            {isExporting
+              ? exportStageLabel || `Exporting MP4 (${Math.round(exportProgress * 100)}%)`
+              : 'Export & Save MP4 (1080×1920)'}
+          </span>
+        </button>
       </div>
     </div>
   );

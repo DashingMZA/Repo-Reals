@@ -6,7 +6,6 @@ import {
   AlertTriangle,
   Check,
   Code2,
-  Download,
   ExternalLink,
   FileText,
   Film,
@@ -80,7 +79,7 @@ export function StudioWorkspace() {
 
   // Loaded media for Canvas renderer
   const mediaRef = useRef<LoadedMedia>({ ownerImg: null, cardImg: null });
-  const [, setMediaTick] = useState(0);
+  const [mediaTick, setMediaTick] = useState(0);
 
   const refreshOutFiles = useCallback(async (topicName: string) => {
     try {
@@ -150,15 +149,25 @@ export function StudioWorkspace() {
     const ownerImg = new Image();
     ownerImg.crossOrigin = 'anonymous';
     ownerImg.onload = () => setMediaTick((t) => t + 1);
+    ownerImg.onerror = () => {
+      if (!ownerImg.src.includes('/api/repo-image')) {
+        ownerImg.src = `/api/repo-image?type=owner&owner=${encodeURIComponent(project.meta.owner)}`;
+      }
+    };
     ownerImg.src = project.meta.ownerImageUrl;
 
     const cardImg = new Image();
     cardImg.crossOrigin = 'anonymous';
     cardImg.onload = () => setMediaTick((t) => t + 1);
+    cardImg.onerror = () => {
+      if (!cardImg.src.includes('/api/repo-image')) {
+        cardImg.src = `/api/repo-image?type=card&owner=${encodeURIComponent(project.meta.owner)}&repo=${encodeURIComponent(project.meta.repo)}`;
+      }
+    };
     cardImg.src = project.meta.cardImageUrl;
 
     mediaRef.current = { ownerImg, cardImg };
-  }, [project.meta.ownerImageUrl, project.meta.cardImageUrl]);
+  }, [project.meta.ownerImageUrl, project.meta.cardImageUrl, project.meta.owner, project.meta.repo]);
 
   const timeline = useMemo(
     () => computeTimeline(project, sceneAudioDurations),
@@ -739,9 +748,9 @@ export function StudioWorkspace() {
   ];
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#0B0F17] text-slate-100">
-      {/* Top Bar Contract: 3 zones separated by gap-8 */}
-      <header className="border-b border-slate-800/80 bg-[#0D131F]/90 px-6 py-3.5 flex items-center justify-between gap-8">
+    <div className="min-h-screen w-full overflow-x-hidden flex flex-col bg-[#0B0F17] text-slate-100">
+      {/* Top Bar Contract: 3 zones separated by gap-4/gap-8 */}
+      <header className="border-b border-slate-800/80 bg-[#0D131F]/90 px-4 sm:px-6 py-3.5 flex items-center justify-between gap-4 sm:gap-8">
         {/* Zone 1: Brand Wordmark */}
         <a
           href="#top"
@@ -769,31 +778,52 @@ export function StudioWorkspace() {
           ))}
         </nav>
 
-        {/* Zone 3: 1 Primary Action */}
+        {/* Zone 3: Compact GitHub link / mobile video jump */}
         <div className="flex items-center gap-3 shrink-0">
-          <button
-            type="button"
-            onClick={handleExportVideo}
-            disabled={isGeneratingAudio || isExporting}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-950 bg-teal-400 rounded-lg hover:bg-teal-300 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+          <a
+            href="#video-stage"
+            className="md:hidden inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-950 bg-teal-400 rounded-lg whitespace-nowrap shrink-0"
           >
-            {isExporting ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Download className="w-3.5 h-3.5" />
-            )}
-            {isExporting ? `Exporting ${Math.round(exportProgress * 100)}%` : 'Export Video'}
-          </button>
+            <Play className="w-3.5 h-3.5" />
+            Video
+          </a>
+          <a
+            href={`https://github.com/${project.meta.fullName}`}
+            target="_blank"
+            rel="noreferrer"
+            className="hidden md:inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-200 border border-slate-700 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+          >
+            GitHub
+            <ExternalLink className="w-3.5 h-3.5" />
+          </a>
         </div>
       </header>
 
       {/* Main Split Studio */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-        {/* Left / Main Workbench (7 cols) */}
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
+        {/* Mobile Tabs (always accessible above workbench/stage on < md) */}
+        <div className="md:hidden w-full grid grid-cols-2 gap-1.5 p-1.5 bg-[#111827] border border-slate-800 rounded-xl">
+          {navItems.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveTab(item.id)}
+              className={`px-3 py-2 text-xs font-medium rounded-lg text-center transition-colors cursor-pointer ${
+                activeTab === item.id
+                  ? 'bg-slate-800 text-teal-300 font-semibold'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Left / Main Workbench */}
         <section
           className={`${
             activeTab === 'preview' ? 'hidden lg:flex lg:col-span-5' : 'lg:col-span-7'
-          } flex flex-col gap-6`}
+          } min-w-0 w-full flex flex-col gap-5 sm:gap-6`}
         >
           {/* GitHub Repo Input Bar */}
           <form
@@ -880,8 +910,8 @@ export function StudioWorkspace() {
             )}
 
             {/* Saved output directory status (unboxed typographic links) */}
-            <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-mono text-slate-400">
+            <div className="pt-2 border-t border-slate-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+              <span className="font-mono text-slate-400 break-all">
                 out/repo-research/{project.meta.topicName}/
               </span>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono">
@@ -904,24 +934,6 @@ export function StudioWorkspace() {
                   )}
               </div>
             </div>
-          </div>
-
-          {/* Mobile Tabs */}
-          <div className="flex md:hidden items-center gap-1 p-1 bg-[#111827] border border-slate-800 rounded-lg overflow-x-auto">
-            {navItems.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer ${
-                  activeTab === item.id
-                    ? 'bg-slate-800 text-teal-300'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                {item.label}
-              </button>
-            ))}
           </div>
 
           {/* Error / Success Alerts */}
@@ -969,19 +981,19 @@ export function StudioWorkspace() {
               className="flex flex-col gap-5"
             >
               {/* Voice & Channel Bar */}
-              <div className="bg-[#111827] border border-slate-800 rounded-xl p-4 flex flex-col gap-4">
-                <div className="flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex flex-col gap-1">
+              <div className="bg-[#111827] border border-slate-800 rounded-xl p-4 flex flex-col gap-4 min-w-0">
+                <div className="flex flex-col gap-4">
+                  <div className="flex flex-col gap-1.5">
                     <span className="text-xs font-medium text-slate-400">
                       Gemini TTS English Voice
                     </span>
-                    <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0B0F17] border border-slate-800 rounded-lg">
+                    <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1 p-1 bg-[#0B0F17] border border-slate-800 rounded-lg">
                       {VOICES.map((v) => (
                         <button
                           key={v.id}
                           type="button"
                           onClick={() => handleVoiceChange(v.id)}
-                          className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          className={`px-3 py-2 sm:py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer text-center ${
                             voiceName === v.id
                               ? 'bg-teal-400 text-slate-950 font-semibold'
                               : 'text-slate-400 hover:text-slate-100'
@@ -993,8 +1005,8 @@ export function StudioWorkspace() {
                     </div>
                   </div>
 
-                  <div className="flex items-end gap-3">
-                    <div className="flex flex-col gap-1">
+                  <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+                    <div className="flex flex-col gap-1 flex-1 sm:max-w-[200px]">
                       <label
                         htmlFor="channel-badge-input"
                         className="text-xs font-medium text-slate-400"
@@ -1006,7 +1018,7 @@ export function StudioWorkspace() {
                         type="text"
                         value={channelName}
                         onChange={(e) => setChannelName(e.target.value)}
-                        className="px-3 py-1.5 bg-[#0B0F17] border border-slate-800 rounded-lg text-xs font-mono text-slate-100 w-36 focus:outline-none focus:border-teal-400/70"
+                        className="w-full px-3 py-2 bg-[#0B0F17] border border-slate-800 rounded-lg text-xs font-mono text-slate-100 focus:outline-none focus:border-teal-400/70"
                       />
                     </div>
 
@@ -1014,7 +1026,7 @@ export function StudioWorkspace() {
                       type="button"
                       onClick={() => synthesizeScenes([0, 1, 2, 3, 4, 5], undefined, hasAllAudio)}
                       disabled={isGeneratingAudio || isExporting}
-                      className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       {isGeneratingAudio ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1275,11 +1287,11 @@ export function StudioWorkspace() {
           )}
         </section>
 
-        {/* Right Sticky 9:16 Stage (5 cols, or centered 12 cols on Stage Focus) */}
+        {/* Right Sticky 9:16 Stage */}
         <aside
           className={`${
             activeTab === 'preview' ? 'lg:col-span-7' : 'lg:col-span-5'
-          } lg:sticky lg:top-6 flex flex-col items-center`}
+          } min-w-0 w-full lg:sticky lg:top-6 flex flex-col items-center`}
         >
           <VideoPreviewStage
             project={project}
@@ -1294,6 +1306,7 @@ export function StudioWorkspace() {
             exportStageLabel={exportStageLabel}
             channelName={channelName}
             hasAllAudio={hasAllAudio}
+            mediaVersion={mediaTick}
             onTogglePlay={handleTogglePlay}
             onSeekFrame={handleSeekFrame}
             onReset={handleReset}
