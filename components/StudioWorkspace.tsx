@@ -585,7 +585,7 @@ export function StudioWorkspace() {
 
       const recorder = new MediaRecorder(combinedStream, {
         mimeType,
-        videoBitsPerSecond: 6_000_000,
+        videoBitsPerSecond: 2_500_000,
       });
 
       const chunks: Blob[] = [];
@@ -651,28 +651,65 @@ export function StudioWorkspace() {
       recorder.stop();
       const blob = await recordingDone;
 
-      setExportStageLabel(
-        `Transcoding & saving out/repo-research/${project.meta.topicName}/video.mp4...`
-      );
+      const CHUNK_SIZE = 2 * 1024 * 1024;
+      const totalChunks = Math.max(1, Math.ceil(blob.size / CHUNK_SIZE));
+      const uploadId = `${Date.now()}`;
+      type SaveVideoResponse = {
+        ok?: boolean;
+        downloadUrl?: string;
+        relativePath?: string;
+        sizeBytes?: number;
+        error?: string;
+      };
+      let saveData: SaveVideoResponse | null = null;
+      let serverSaveFailedReason = '';
 
-      const formData = new FormData();
-      formData.append('topicName', project.meta.topicName);
-      formData.append('video', blob, `${project.meta.topicName}.webm`);
+      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+        const start = chunkIndex * CHUNK_SIZE;
+        const end = Math.min(blob.size, start + CHUNK_SIZE);
+        const chunkBlob = blob.slice(start, end, mimeType);
 
-      const saveRes = await fetch('/api/out/save-video', {
-        method: 'POST',
-        body: formData,
-      });
-      const saveData = await saveRes.json();
+        setExportStageLabel(
+          chunkIndex < totalChunks - 1
+            ? `Uploading video chunk ${chunkIndex + 1} of ${totalChunks}...`
+            : `Transcoding & saving out/repo-research/${project.meta.topicName}/video.mp4...`
+        );
 
-      if (saveRes.ok && saveData.downloadUrl) {
+        const formData = new FormData();
+        formData.append('topicName', project.meta.topicName);
+        formData.append('chunkIndex', String(chunkIndex));
+        formData.append('totalChunks', String(totalChunks));
+        formData.append('uploadId', uploadId);
+        formData.append('video', chunkBlob, `${project.meta.topicName}.webm`);
+
+        const saveRes = await fetch('/api/out/save-video', {
+          method: 'POST',
+          body: formData,
+        });
+        const rawText = await saveRes.text();
+        let parsed: SaveVideoResponse | null = null;
+        try {
+          parsed = JSON.parse(rawText) as SaveVideoResponse;
+        } catch {
+          serverSaveFailedReason = `Server returned HTTP ${saveRes.status}`;
+          break;
+        }
+
+        if (!saveRes.ok) {
+          serverSaveFailedReason = parsed?.error || `Server returned HTTP ${saveRes.status}`;
+          break;
+        }
+        saveData = parsed;
+      }
+
+      if (saveData?.ok && saveData.downloadUrl) {
         const a = document.createElement('a');
         a.href = saveData.downloadUrl;
         a.download = `${project.meta.topicName}-video.mp4`;
         a.click();
         await refreshOutFiles(project.meta.topicName);
         setExportMessage(
-          `Saved ${saveData.relativePath} (${(saveData.sizeBytes / (1024 * 1024)).toFixed(1)} MB)`
+          `Saved ${saveData.relativePath} (${((saveData.sizeBytes ?? 0) / (1024 * 1024)).toFixed(1)} MB)`
         );
       } else {
         const url = URL.createObjectURL(blob);
@@ -682,11 +719,11 @@ export function StudioWorkspace() {
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 5000);
         setExportMessage(
-          `Exported ${project.meta.topicName}-1080x1920.webm (${saveData.error || 'server MP4 save skipped'})`
+          `Downloaded ${project.meta.topicName}-1080x1920.webm (${serverSaveFailedReason || 'server MP4 save skipped'})`
         );
       }
     } catch (err) {
-      setTtsError(err instanceof Error ? err.message : 'Video export failed');
+      setRepoError(err instanceof Error ? err.message : 'Video export failed');
     } finally {
       setIsExporting(false);
       setExportProgress(0);
