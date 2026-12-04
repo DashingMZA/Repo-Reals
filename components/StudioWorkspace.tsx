@@ -94,8 +94,14 @@ export function StudioWorkspace() {
     }
   }, []);
 
+  const scenesRef = useRef(project.scenes);
+  useEffect(() => {
+    scenesRef.current = project.scenes;
+  }, [project.scenes]);
+
   useEffect(() => {
     let cancelled = false;
+    const currentScenes = scenesRef.current;
     fetch(`/api/out/file?topic=${encodeURIComponent(project.meta.topicName)}`)
       .then((res) => (res.ok ? res.json() : null))
       .then(async (data) => {
@@ -103,6 +109,21 @@ export function StudioWorkspace() {
         if (Array.isArray(data.files)) {
           setSavedOutFiles(data.files);
         }
+        const savedCaptionTimings =
+          data.captionTimings && typeof data.captionTimings === 'object'
+            ? (data.captionTimings as Record<string, Array<{ startSec: number; endSec: number }>>)
+            : null;
+        if (savedCaptionTimings) {
+          setProject((prev) => ({
+            ...prev,
+            scenes: prev.scenes.map((s) =>
+              Array.isArray(savedCaptionTimings[s.id])
+                ? { ...s, captionTimings: savedCaptionTimings[s.id] }
+                : s
+            ),
+          }));
+        }
+
         const cachedIds: string[] = Array.isArray(data.cachedScenes) ? data.cachedScenes : [];
         if (cachedIds.length === 0) return;
 
@@ -111,8 +132,8 @@ export function StudioWorkspace() {
         const loadedDurations: Record<number, number> = {};
         const loadedBuffers: Record<number, AudioBuffer> = {};
 
-        for (let i = 0; i < project.scenes.length; i++) {
-          const s = project.scenes[i];
+        for (let i = 0; i < currentScenes.length; i++) {
+          const s = currentScenes[i];
           if (!cachedIds.includes(s.id)) continue;
           try {
             const wavRes = await fetch(
@@ -143,7 +164,7 @@ export function StudioWorkspace() {
     return () => {
       cancelled = true;
     };
-  }, [project.meta.topicName, project.scenes]);
+  }, [project.meta.topicName]);
 
   useEffect(() => {
     const ownerImg = new Image();
@@ -218,7 +239,10 @@ export function StudioWorkspace() {
       indices: number[],
       overrideVoice?: VoiceName,
       force = false
-    ): Promise<Record<number, AudioBuffer> | null> => {
+    ): Promise<{
+      buffers: Record<number, AudioBuffer>;
+      timingsBySceneId: Record<string, Array<{ startSec: number; endSec: number }>>;
+    } | null> => {
       const targetVoice = overrideVoice ?? voiceName;
       const ctx = ensureAudioContext();
       setIsGeneratingAudio(true);
@@ -227,11 +251,12 @@ export function StudioWorkspace() {
       const newBase64: Record<number, string> = { ...sceneAudioBase64 };
       const newDurations: Record<number, number> = { ...sceneAudioDurations };
       const buffers: Record<number, AudioBuffer> = { ...audioBuffersRef.current };
+      const timingsBySceneId: Record<string, Array<{ startSec: number; endSec: number }>> = {};
 
       try {
         // Use 1 single batch TTS call when synthesizing multiple scenes to save API quota (6x fewer requests)
         if (indices.length > 1 && indices.length === project.scenes.length) {
-          setAudioProgressLabel('Synthesizing full 6-scene English voiceover (1 batch call)...');
+          setAudioProgressLabel('Synthesizing & aligning 6-scene English voiceover...');
           const res = await fetch('/api/tts/batch', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -239,7 +264,11 @@ export function StudioWorkspace() {
               topicName: project.meta.topicName,
               voiceName: targetVoice,
               force,
-              scenes: project.scenes.map((s) => ({ id: s.id, text: s.narration })),
+              scenes: project.scenes.map((s) => ({
+                id: s.id,
+                text: s.narration,
+                caption: s.caption,
+              })),
             }),
           });
           const data = await res.json();
@@ -248,34 +277,52 @@ export function StudioWorkspace() {
           }
 
           for (let i = 0; i < project.scenes.length; i++) {
+            const scene = project.scenes[i];
             const match = data.scenes.find(
-              (item: { id: string; audioBase64: string }) => item.id === project.scenes[i].id
+              (item: {
+                id: string;
+                audioBase64: string;
+                captionTimings?: Array<{ startSec: number; endSec: number }>;
+              }) => item.id === scene.id
             );
             if (!match?.audioBase64) continue;
             const decoded = await decodeWavBase64(ctx, match.audioBase64);
             newBase64[i] = match.audioBase64;
             newDurations[i] = decoded.duration;
             buffers[i] = decoded;
+            if (Array.isArray(match.captionTimings)) {
+              timingsBySceneId[scene.id] = match.captionTimings;
+            }
+          }
+
+          if (Object.keys(timingsBySceneId).length > 0) {
+            setProject((prev) => ({
+              ...prev,
+              scenes: prev.scenes.map((s) =>
+                timingsBySceneId[s.id] ? { ...s, captionTimings: timingsBySceneId[s.id] } : s
+              ),
+            }));
           }
 
           audioBuffersRef.current = buffers;
           setSceneAudioBase64(newBase64);
           setSceneAudioDurations(newDurations);
           await refreshOutFiles(project.meta.topicName);
-          return buffers;
+          return { buffers, timingsBySceneId };
         }
 
         for (let step = 0; step < indices.length; step++) {
           const idx = indices[step];
           const scene = project.scenes[idx];
           if (!scene) continue;
-          setAudioProgressLabel(`Synthesizing scene ${step + 1} of ${indices.length} (${scene.label})...`);
+          setAudioProgressLabel(`Synthesizing & aligning scene ${step + 1} of ${indices.length} (${scene.label})...`);
 
           const res = await fetch('/api/tts', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               text: scene.narration,
+              caption: scene.caption,
               voiceName: targetVoice,
               topicName: project.meta.topicName,
               sceneId: scene.id,
@@ -291,6 +338,18 @@ export function StudioWorkspace() {
           newBase64[idx] = data.audioBase64;
           newDurations[idx] = decoded.duration;
           buffers[idx] = decoded;
+          if (Array.isArray(data.captionTimings)) {
+            timingsBySceneId[scene.id] = data.captionTimings;
+          }
+        }
+
+        if (Object.keys(timingsBySceneId).length > 0) {
+          setProject((prev) => ({
+            ...prev,
+            scenes: prev.scenes.map((s) =>
+              timingsBySceneId[s.id] ? { ...s, captionTimings: timingsBySceneId[s.id] } : s
+            ),
+          }));
         }
 
         audioBuffersRef.current = buffers;
@@ -316,7 +375,7 @@ export function StudioWorkspace() {
           }
         }
 
-        return buffers;
+        return { buffers, timingsBySceneId };
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Voice synthesis failed';
         setTtsError(msg);
@@ -337,17 +396,27 @@ export function StudioWorkspace() {
     ]
   );
 
-  // Schedule audio + drive animation frames while playing
+  // Schedule audio + drive animation frames synced directly to AudioContext clock
   const playStartTimeRef = useRef<number>(0);
   const playStartFrameRef = useRef<number>(0);
+  const playAudioCtxAnchorRef = useRef<{ audioStartSec: number; startFrame: number } | null>(null);
+  const totalFramesRef = useRef<number>(timeline.totalFrames);
+  useEffect(() => {
+    totalFramesRef.current = timeline.totalFrames;
+  }, [timeline.totalFrames]);
 
   const schedulePlaybackFromFrame = useCallback(
     (startFrame: number, activeTimeline = timeline) => {
       stopActiveAudio();
-      if (isMuted) return;
+      if (isMuted) {
+        playAudioCtxAnchorRef.current = null;
+        return;
+      }
 
       const ctx = ensureAudioContext();
       const now = ctx.currentTime + 0.04;
+      playAudioCtxAnchorRef.current = { audioStartSec: now, startFrame };
+
       const masterGain = ctx.createGain();
       masterGain.gain.setValueAtTime(1, now);
       masterGain.connect(ctx.destination);
@@ -388,12 +457,23 @@ export function StudioWorkspace() {
 
     let rafId = 0;
     const tick = (nowMs: number) => {
-      const elapsedSec = (nowMs - playStartTimeRef.current) / 1000;
-      const nextFrame = Math.floor(playStartFrameRef.current + elapsedSec * FPS);
+      const anchor = playAudioCtxAnchorRef.current;
+      const ctx = audioCtxRef.current;
+      const totalFrames = totalFramesRef.current;
 
-      if (nextFrame >= timeline.totalFrames - 1) {
-        setCurrentFrame(timeline.totalFrames - 1);
+      let nextFrame: number;
+      if (anchor && ctx && ctx.state === 'running') {
+        const elapsedSec = Math.max(0, ctx.currentTime - anchor.audioStartSec);
+        nextFrame = Math.floor(anchor.startFrame + elapsedSec * FPS);
+      } else {
+        const elapsedSec = (nowMs - playStartTimeRef.current) / 1000;
+        nextFrame = Math.floor(playStartFrameRef.current + elapsedSec * FPS);
+      }
+
+      if (nextFrame >= totalFrames - 1) {
+        setCurrentFrame(totalFrames - 1);
         setIsPlaying(false);
+        playAudioCtxAnchorRef.current = null;
         stopActiveAudio();
         return;
       }
@@ -404,11 +484,12 @@ export function StudioWorkspace() {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, playbackEpoch, timeline.totalFrames, stopActiveAudio]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isPlaying, playbackEpoch, stopActiveAudio]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleTogglePlay = async () => {
     if (isPlaying) {
       setIsPlaying(false);
+      playAudioCtxAnchorRef.current = null;
       stopActiveAudio();
       return;
     }
@@ -424,10 +505,10 @@ export function StudioWorkspace() {
 
     let updatedTimeline = timeline;
     if (missing.length > 0 && !ttsError) {
-      const buffers = await synthesizeScenes(missing);
-      if (buffers) {
+      const synthResult = await synthesizeScenes(missing);
+      if (synthResult) {
         const durMap: Record<number, number> = { ...sceneAudioDurations };
-        for (const [k, buf] of Object.entries(buffers)) {
+        for (const [k, buf] of Object.entries(synthResult.buffers)) {
           durMap[Number(k)] = buf.duration;
         }
         updatedTimeline = computeTimeline(project, durMap);
@@ -449,6 +530,7 @@ export function StudioWorkspace() {
 
   const handleReset = () => {
     setIsPlaying(false);
+    playAudioCtxAnchorRef.current = null;
     stopActiveAudio();
     setCurrentFrame(0);
   };
@@ -457,15 +539,45 @@ export function StudioWorkspace() {
     const nextMuted = !isMuted;
     setIsMuted(nextMuted);
     if (nextMuted) {
+      playAudioCtxAnchorRef.current = null;
       stopActiveAudio();
     } else if (isPlaying) {
-      schedulePlaybackFromFrame(currentFrame);
+      // schedulePlaybackFromFrame reads state closure; call setTimeout 0 or direct unmuted playback sync
+      const ctx = ensureAudioContext();
+      const now = ctx.currentTime + 0.04;
+      playAudioCtxAnchorRef.current = { audioStartSec: now, startFrame: currentFrame };
+      const masterGain = ctx.createGain();
+      masterGain.gain.setValueAtTime(1, now);
+      masterGain.connect(ctx.destination);
+      activeNodesRef.current.push(masterGain);
+
+      for (const st of timeline.scenes) {
+        const buffer = audioBuffersRef.current[st.index];
+        if (!buffer) continue;
+        const sceneEndFrame = st.startFrame + st.durationFrames;
+        if (sceneEndFrame <= currentFrame) continue;
+        const offsetSec = Math.max(0, (currentFrame - st.startFrame) / FPS);
+        const delaySec = Math.max(0, (st.startFrame - currentFrame) / FPS);
+        if (offsetSec < buffer.duration) {
+          const src = ctx.createBufferSource();
+          src.buffer = buffer;
+          src.connect(masterGain);
+          src.start(now + delaySec, offsetSec);
+          activeNodesRef.current.push(src);
+        }
+      }
+      for (const cue of timeline.sfxCues) {
+        if (cue.frame < currentFrame) continue;
+        scheduleSfxAtTime(ctx, masterGain, cue.sound, now + (cue.frame - currentFrame) / FPS, cue.gain);
+      }
+      setPlaybackEpoch((e) => e + 1);
     }
   };
 
   const handleVoiceChange = (nextVoice: VoiceName) => {
     setVoiceName(nextVoice);
     setIsPlaying(false);
+    playAudioCtxAnchorRef.current = null;
     stopActiveAudio();
     setSceneAudioBase64({});
     setSceneAudioDurations({});
@@ -479,7 +591,9 @@ export function StudioWorkspace() {
   ) => {
     setProject((prev) => ({
       ...prev,
-      scenes: prev.scenes.map((s, i) => (i === idx ? { ...s, [field]: value } : s)),
+      scenes: prev.scenes.map((s, i) =>
+        i === idx ? { ...s, [field]: value, captionTimings: undefined } : s
+      ),
     }));
     if (field === 'narration') {
       // Clear cached audio for modified scene
@@ -539,6 +653,7 @@ export function StudioWorkspace() {
   const handleExportVideo = async () => {
     if (isExporting) return;
     setIsPlaying(false);
+    playAudioCtxAnchorRef.current = null;
     stopActiveAudio();
     setExportMessage(null);
 
@@ -546,15 +661,24 @@ export function StudioWorkspace() {
       .map((_, i) => i)
       .filter((i) => !audioBuffersRef.current[i]);
 
+    let activeProject = project;
     let activeTimeline = timeline;
     if (missing.length > 0 && !ttsError) {
-      const buffers = await synthesizeScenes(missing);
-      if (buffers) {
+      const synthResult = await synthesizeScenes(missing);
+      if (synthResult) {
         const durMap: Record<number, number> = { ...sceneAudioDurations };
-        for (const [k, buf] of Object.entries(buffers)) {
+        for (const [k, buf] of Object.entries(synthResult.buffers)) {
           durMap[Number(k)] = buf.duration;
         }
-        activeTimeline = computeTimeline(project, durMap);
+        activeProject = {
+          ...project,
+          scenes: project.scenes.map((s) =>
+            synthResult.timingsBySceneId[s.id]
+              ? { ...s, captionTimings: synthResult.timingsBySceneId[s.id] }
+              : s
+          ),
+        };
+        activeTimeline = computeTimeline(activeProject, durMap);
       }
       // If TTS returned quota error, continue exporting visual + SFX video instead of blocking
     }
@@ -574,6 +698,9 @@ export function StudioWorkspace() {
       offscreen.height = VIDEO_HEIGHT;
       const ctx = offscreen.getContext('2d');
       if (!ctx) throw new Error('Could not initialize 2D export context');
+
+      // Pre-render frame 0 before starting MediaRecorder capture stream
+      renderVideoFrame(ctx, activeProject, activeTimeline, 0, channelName, mediaRef.current);
 
       const audioCtx = ensureAudioContext();
       const dest = audioCtx.createMediaStreamDestination();
@@ -608,7 +735,9 @@ export function StudioWorkspace() {
         };
       });
 
-      const startAudioTime = audioCtx.currentTime + 0.08;
+      const totalExportSec = activeTimeline.totalFrames / FPS;
+      const startAudioTime = audioCtx.currentTime + 0.12;
+
       for (const st of activeTimeline.scenes) {
         const buffer = audioBuffersRef.current[st.index];
         if (!buffer) continue;
@@ -629,26 +758,26 @@ export function StudioWorkspace() {
       }
 
       recorder.start(250);
-      const startMs = performance.now();
 
       await new Promise<void>((resolve) => {
-        const step = (nowMs: number) => {
-          const elapsedSec = (nowMs - startMs) / 1000;
+        const step = () => {
+          // Lock video frame progression strictly to AudioContext hardware sample clock
+          const elapsedSec = Math.max(0, audioCtx.currentTime - startAudioTime);
           const frame = Math.min(
             activeTimeline.totalFrames - 1,
             Math.floor(elapsedSec * FPS)
           );
           renderVideoFrame(
             ctx,
-            project,
+            activeProject,
             activeTimeline,
             frame,
             channelName,
             mediaRef.current
           );
-          setExportProgress(frame / Math.max(1, activeTimeline.totalFrames - 1));
+          setExportProgress(Math.min(1, elapsedSec / Math.max(0.1, totalExportSec)));
 
-          if (frame >= activeTimeline.totalFrames - 1) {
+          if (elapsedSec >= totalExportSec) {
             resolve();
             return;
           }

@@ -14,6 +14,11 @@ export interface RepoFeature {
   tag: string;
 }
 
+export interface CaptionTiming {
+  startSec: number;
+  endSec: number;
+}
+
 export interface SceneScript {
   id: string;
   index: number;
@@ -21,6 +26,7 @@ export interface SceneScript {
   title: string;
   narration: string;
   caption: string;
+  captionTimings?: CaptionTiming[];
   reveals: [number, SfxName][];
   defaultDurationSec: number;
 }

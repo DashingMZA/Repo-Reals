@@ -3,8 +3,16 @@ import fs from 'fs/promises';
 import path from 'path';
 import { ttsAi } from '@/lib/gemini';
 import { ensureTopicDir, getTopicDir, sanitizeFileId } from '@/lib/out-storage';
+import { alignSingleWavCaptions } from '@/lib/audio-align';
+import { CaptionTiming } from '@/lib/video-types';
 
 const ALLOWED_VOICES = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
+
+function splitChunks(caption: string, fallback: string): string[] {
+  const src = (caption || fallback).trim();
+  const chunks = src.split('|').map((c) => c.trim()).filter(Boolean);
+  return chunks.length > 0 ? chunks : [src];
+}
 
 function isQuotaError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -58,6 +66,7 @@ export async function POST(req: NextRequest) {
 
     const body = await req.json();
     const text = typeof body?.text === 'string' ? body.text.trim() : '';
+    const caption = typeof body?.caption === 'string' ? body.caption.trim() : '';
     const requestedVoice = typeof body?.voiceName === 'string' ? body.voiceName : 'Kore';
     const voiceName = ALLOWED_VOICES.has(requestedVoice) ? requestedVoice : 'Kore';
     const topicName = typeof body?.topicName === 'string' ? body.topicName.trim() : '';
@@ -75,17 +84,34 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const captionChunks = splitChunks(caption, text);
+
     // Serve disk-cached WAV if already synthesized and not forced
     if (!force && topicName && sceneId) {
       try {
         const safeId = sanitizeFileId(sceneId);
-        const cachedPath = path.join(getTopicDir(topicName), 'audio', `${safeId}.wav`);
+        const audioDir = path.join(getTopicDir(topicName), 'audio');
+        const cachedPath = path.join(audioDir, `${safeId}.wav`);
         const cachedBuf = await fs.readFile(cachedPath);
         if (cachedBuf.length > 44) {
+          let captionTimings: CaptionTiming[] | undefined;
+          try {
+            const raw = await fs.readFile(path.join(audioDir, 'timings.json'), 'utf8');
+            const parsed = JSON.parse(raw) as Record<string, CaptionTiming[]>;
+            if (Array.isArray(parsed[safeId]) && parsed[safeId].length === captionChunks.length) {
+              captionTimings = parsed[safeId];
+            }
+          } catch {
+            // ignore missing timings
+          }
+          if (!captionTimings) {
+            captionTimings = await alignSingleWavCaptions(cachedBuf, cachedPath, text, captionChunks);
+          }
           return NextResponse.json({
             audioBase64: cachedBuf.toString('base64'),
             mimeType: 'audio/wav',
             voiceName,
+            captionTimings,
             cached: true,
           });
         }
@@ -122,15 +148,27 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    const wavBuf = Buffer.from(base64Audio, 'base64');
+    let captionTimings: CaptionTiming[] | undefined;
+
     if (topicName && sceneId) {
       const topicDir = await ensureTopicDir(topicName);
       const safeSceneId = sanitizeFileId(sceneId);
       const audioDir = path.join(topicDir, 'audio');
       await fs.mkdir(audioDir, { recursive: true });
-      await fs.writeFile(
-        path.join(audioDir, `${safeSceneId}.wav`),
-        Buffer.from(base64Audio, 'base64')
-      );
+      const wavPath = path.join(audioDir, `${safeSceneId}.wav`);
+      await fs.writeFile(wavPath, wavBuf);
+
+      captionTimings = await alignSingleWavCaptions(wavBuf, wavPath, text, captionChunks);
+      const timingsPath = path.join(audioDir, 'timings.json');
+      let existing: Record<string, CaptionTiming[]> = {};
+      try {
+        existing = JSON.parse(await fs.readFile(timingsPath, 'utf8'));
+      } catch {
+        existing = {};
+      }
+      existing[safeSceneId] = captionTimings;
+      await fs.writeFile(timingsPath, JSON.stringify(existing, null, 2), 'utf8');
     }
 
     return NextResponse.json({
@@ -138,6 +176,7 @@ export async function POST(req: NextRequest) {
       mimeType: 'audio/wav',
       voiceName,
       modelUsed,
+      captionTimings,
       cached: false,
     });
   } catch (err) {

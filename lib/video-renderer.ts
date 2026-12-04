@@ -1,4 +1,4 @@
-import { RepoVideoProject } from './video-types';
+import { CaptionTiming, RepoVideoProject } from './video-types';
 import {
   BUFFER_FRAMES,
   FPS,
@@ -103,9 +103,26 @@ function speechWeight(chunk: string): number {
   return chunk.length + 5 * (chunk.match(/\d/g)?.length ?? 0);
 }
 
-export function getActiveCaptionChunk(caption: string, localFrame: number, speechFrames: number): string {
+export function getActiveCaptionChunk(
+  caption: string,
+  localFrame: number,
+  speechFrames: number,
+  captionTimings?: CaptionTiming[]
+): string {
   const chunks = caption.split('|').map((c) => c.trim()).filter(Boolean);
   if (chunks.length === 0) return '';
+
+  if (captionTimings && captionTimings.length === chunks.length) {
+    const localSec = localFrame / FPS;
+    for (let i = 0; i < chunks.length; i++) {
+      const nextStart = i + 1 < chunks.length ? captionTimings[i + 1].startSec : Infinity;
+      if (localSec < nextStart) {
+        return chunks[i];
+      }
+    }
+    return chunks[chunks.length - 1];
+  }
+
   const total = chunks.reduce((sum, c) => sum + speechWeight(c), 0);
   const position = (localFrame / Math.max(1, speechFrames)) * total;
   let elapsed = 0;
@@ -651,29 +668,51 @@ export function renderVideoFrame(
 
     y += 260;
 
-    // Live demo / license info
+    // Live demo / license info (auto-fit & wrap cleanly within contentWidth)
     const pSub = spring(localFrame, revealFrame(2));
     ctx.save();
     ctx.globalAlpha = sceneAlpha * pSub;
+    const rawSubtext = (project.ctaSubtext || '').replace(/^https?:\/\//, '').trim();
+    const demoLine =
+      rawSubtext.includes(' ') && rawSubtext.length > 42
+        ? rawSubtext
+        : `Live Demo: ${rawSubtext}`;
     ctx.fillStyle = '#CBD5E1';
-    ctx.font = '600 34px "DM Sans", sans-serif';
-    ctx.fillText(
-      `Live Demo: ${project.ctaSubtext.replace(/^https?:\/\//, '')}`,
+    let demoFontSize = 34;
+    ctx.font = `600 ${demoFontSize}px "DM Sans", sans-serif`;
+    while (ctx.measureText(demoLine).width > contentWidth - 40 && demoFontSize > 26) {
+      demoFontSize -= 2;
+      ctx.font = `600 ${demoFontSize}px "DM Sans", sans-serif`;
+    }
+    const demoBottomY = drawWrappedText(
+      ctx,
+      demoLine,
       VIDEO_WIDTH / 2,
-      y
+      y,
+      contentWidth - 40,
+      demoFontSize + 12,
+      2
     );
+
+    const licenseLine = `${project.meta.license ? `${project.meta.license} Open Source` : 'Verify license before use'} · ${project.meta.language || 'Web'}`;
     ctx.fillStyle = '#94A3B8';
-    ctx.font = '500 28px "JetBrains Mono", monospace';
-    ctx.fillText(
-      `${project.meta.license ? `${project.meta.license} Open Source` : 'Verify license before use'} · ${project.meta.language || 'Web'}`,
-      VIDEO_WIDTH / 2,
-      y + 56
-    );
+    let licFontSize = 28;
+    ctx.font = `500 ${licFontSize}px "JetBrains Mono", monospace`;
+    while (ctx.measureText(licenseLine).width > contentWidth - 40 && licFontSize > 22) {
+      licFontSize -= 2;
+      ctx.font = `500 ${licFontSize}px "JetBrains Mono", monospace`;
+    }
+    ctx.fillText(licenseLine, VIDEO_WIDTH / 2, demoBottomY + 14);
     ctx.restore();
   }
 
   // 5. SubtitleBox (top: 1520, single-line pill, border #54f0ca60, bg #091925)
-  const activeChunk = getActiveCaptionChunk(scene.caption, localFrame, sceneTiming.speechFrames);
+  const activeChunk = getActiveCaptionChunk(
+    scene.caption,
+    localFrame,
+    sceneTiming.speechFrames,
+    scene.captionTimings
+  );
   if (activeChunk) {
     ctx.save();
     ctx.font = '800 37px "Plus Jakarta Sans", sans-serif';

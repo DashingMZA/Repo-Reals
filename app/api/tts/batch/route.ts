@@ -8,12 +8,28 @@ import {
   sanitizeFileId,
   sanitizeTopicName,
 } from '@/lib/out-storage';
+import {
+  alignMasterWavToScenes,
+  alignSingleWavCaptions,
+  getWavDurationSec,
+} from '@/lib/audio-align';
+import { CaptionTiming } from '@/lib/video-types';
 
 const ALLOWED_VOICES = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
 
 interface BatchSceneInput {
   id: string;
   text: string;
+  caption?: string;
+}
+
+function splitCaptionChunks(caption: string, fallbackNarration: string): string[] {
+  const source = (caption || fallbackNarration).trim();
+  const chunks = source
+    .split('|')
+    .map((c) => c.trim())
+    .filter(Boolean);
+  return chunks.length > 0 ? chunks : [source];
 }
 
 function isQuotaError(err: unknown): boolean {
@@ -57,38 +73,6 @@ async function generateBatchWav(
   return Buffer.from(base64Audio, 'base64');
 }
 
-async function getWavDurationSec(wavPath: string): Promise<number> {
-  const { stderr } = await execFileAsync('ffmpeg', ['-i', wavPath, '-f', 'null', '-']).catch(
-    (e: { stderr?: string }) => ({ stderr: e.stderr || '' })
-  );
-  const match = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
-  if (!match) return 0;
-  return Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
-}
-
-async function detectSilenceMidpoints(wavPath: string): Promise<Array<{ mid: number; dur: number }>> {
-  const { stderr } = await execFileAsync('ffmpeg', [
-    '-i',
-    wavPath,
-    '-af',
-    'silencedetect=noise=-36dB:d=0.32',
-    '-f',
-    'null',
-    '-',
-  ]).catch((e: { stderr?: string }) => ({ stderr: e.stderr || '' }));
-
-  const points: Array<{ mid: number; dur: number }> = [];
-  const regex = /silence_end:\s*([\d.]+)\s*\|\s*silence_duration:\s*([\d.]+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = regex.exec(stderr)) !== null) {
-    const end = parseFloat(m[1]);
-    const dur = parseFloat(m[2]);
-    const mid = Math.max(0, end - dur / 2);
-    points.push({ mid, dur });
-  }
-  return points;
-}
-
 export async function POST(req: NextRequest) {
   try {
     if (!process.env.GEMINI_API_KEY) {
@@ -109,26 +93,105 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Invalid scenes list.' }, { status: 400 });
     }
 
-    const scenes = rawScenes.map((s) => ({
-      id: sanitizeFileId(String(s.id ?? '')),
-      text: String(s.text ?? '').trim(),
-    }));
+    const scenes = rawScenes.map((s) => {
+      const id = sanitizeFileId(String(s.id ?? ''));
+      const text = String(s.text ?? '').trim();
+      const captionChunks = splitCaptionChunks(String(s.caption ?? ''), text);
+      return { id, text, captionChunks };
+    });
 
     const topicDir = await ensureTopicDir(topicName);
     const audioDir = path.join(topicDir, 'audio');
     await fs.mkdir(audioDir, { recursive: true });
+    const masterPath = path.join(audioDir, 'master_full.wav');
+    const timingsPath = path.join(audioDir, 'timings.json');
 
     // Check if all scene WAVs are already cached on disk
     if (!force) {
       try {
-        const cachedResults: Array<{ id: string; audioBase64: string }> = [];
+        let savedTimings: Record<string, CaptionTiming[]> | null = null;
+        try {
+          const rawTimings = await fs.readFile(timingsPath, 'utf8');
+          const parsed = JSON.parse(rawTimings) as Record<string, CaptionTiming[]>;
+          if (
+            scenes.every(
+              (s) =>
+                Array.isArray(parsed[s.id]) && parsed[s.id].length === s.captionChunks.length
+            )
+          ) {
+            savedTimings = parsed;
+          }
+        } catch {
+          savedTimings = null;
+        }
+
+        // If timings.json wasn't computed yet, align from existing master_full.wav (no extra TTS call!)
+        if (!savedTimings) {
+          const masterStat = await fs.stat(masterPath).catch(() => null);
+          if (masterStat && masterStat.size > 44) {
+            const masterBuf = await fs.readFile(masterPath);
+            const totalDur = await getWavDurationSec(masterPath);
+            if (totalDur > 1) {
+              const aligned = await alignMasterWavToScenes(
+                masterBuf,
+                masterPath,
+                scenes.map((s) => ({
+                  id: s.id,
+                  narration: s.text,
+                  captionChunks: s.captionChunks,
+                })),
+                totalDur
+              );
+              for (let i = 0; i < scenes.length; i++) {
+                await execFileAsync('ffmpeg', [
+                  '-y',
+                  '-ss',
+                  aligned.splitBoundariesSec[i].toFixed(3),
+                  '-to',
+                  aligned.splitBoundariesSec[i + 1].toFixed(3),
+                  '-i',
+                  masterPath,
+                  '-c:a',
+                  'pcm_s16le',
+                  path.join(audioDir, `${scenes[i].id}.wav`),
+                ]);
+              }
+              savedTimings = aligned.captionTimingsByScene;
+              await fs.writeFile(timingsPath, JSON.stringify(savedTimings, null, 2), 'utf8');
+            }
+          }
+        }
+
+        const cachedResults: Array<{
+          id: string;
+          audioBase64: string;
+          captionTimings?: CaptionTiming[];
+        }> = [];
         for (const s of scenes) {
-          const buf = await fs.readFile(path.join(audioDir, `${s.id}.wav`));
+          const wavPath = path.join(audioDir, `${s.id}.wav`);
+          const buf = await fs.readFile(wavPath);
           if (buf.length <= 44) throw new Error('empty');
-          cachedResults.push({ id: s.id, audioBase64: buf.toString('base64') });
+          if (!savedTimings) {
+            savedTimings = savedTimings || {};
+            savedTimings[s.id] = await alignSingleWavCaptions(
+              buf,
+              wavPath,
+              s.text,
+              s.captionChunks
+            );
+          }
+          cachedResults.push({
+            id: s.id,
+            audioBase64: buf.toString('base64'),
+            captionTimings: savedTimings?.[s.id],
+          });
+        }
+        if (savedTimings) {
+          await fs.writeFile(timingsPath, JSON.stringify(savedTimings, null, 2), 'utf8');
         }
         return NextResponse.json({
           scenes: cachedResults,
+          captionTimingsByScene: savedTimings ?? {},
           cached: true,
           voiceName,
         });
@@ -137,10 +200,10 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Combine scenes with distinct pause cues so 1 single Gemini TTS request voices all 6 scenes
-    const combinedText = scenes.map((s) => s.text).join('\n\n... ... ...\n\n');
+    // Combine scenes with clean pause cues so 1 single Gemini TTS request voices all 6 scenes
+    const combinedText = scenes.map((s) => s.text).join('\n\n...\n\n');
     const style =
-      'Clear, energetic, articulate software developer narrator in natural English. Leave a crisp half-second pause at each paragraph break.';
+      'Clear, energetic, articulate software developer narrator in natural English. Leave a crisp 0.7-second silent pause between each paragraph.';
 
     let masterWav: Buffer;
     let modelUsed = 'gemini-3.8-flash-lite-tts';
@@ -169,47 +232,27 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const masterPath = path.join(audioDir, 'master_full.wav');
     await fs.writeFile(masterPath, masterWav);
-
     const totalDur = await getWavDurationSec(masterPath);
-    const neededSplits = scenes.length - 1;
-    let splitTimes: number[] = [];
 
-    if (neededSplits > 0 && totalDur > 1) {
-      const silences = await detectSilenceMidpoints(masterPath);
-      const interiorSilences = silences.filter((s) => s.mid > 1.2 && s.mid < totalDur - 1.2);
+    // Align exact spoken scene boundaries + per-chunk caption timings using audio + silence snapping
+    const aligned = await alignMasterWavToScenes(
+      masterWav,
+      masterPath,
+      scenes.map((s) => ({
+        id: s.id,
+        narration: s.text,
+        captionChunks: s.captionChunks,
+      })),
+      totalDur
+    );
 
-      // Compute target proportional timestamps by word count
-      const wordCounts = scenes.map((s) => Math.max(1, s.text.split(/\s+/).length));
-      const totalWords = wordCounts.reduce((a, b) => a + b, 0);
-      const targets: number[] = [];
-      let acc = 0;
-      for (let i = 0; i < neededSplits; i++) {
-        acc += wordCounts[i];
-        targets.push((acc / totalWords) * totalDur);
-      }
-
-      // Snap each proportional target to the nearest detected silence midpoint within +-2.5s
-      let lastChosen = 0;
-      splitTimes = targets.map((target) => {
-        const candidates = interiorSilences.filter(
-          (s) => s.mid > lastChosen + 1.0 && Math.abs(s.mid - target) <= 2.5
-        );
-        if (candidates.length > 0) {
-          candidates.sort((a, b) => Math.abs(a.mid - target) - Math.abs(b.mid - target));
-          lastChosen = candidates[0].mid;
-          return candidates[0].mid;
-        }
-        const fallback = Math.max(lastChosen + 1.0, target);
-        lastChosen = fallback;
-        return fallback;
-      });
-    }
-
-    // Slice master WAV into per-scene WAV files and save voice.mp3
-    const boundaries = [0, ...splitTimes, totalDur];
-    const outputScenes: Array<{ id: string; audioBase64: string }> = [];
+    const boundaries = aligned.splitBoundariesSec;
+    const outputScenes: Array<{
+      id: string;
+      audioBase64: string;
+      captionTimings: CaptionTiming[];
+    }> = [];
 
     for (let i = 0; i < scenes.length; i++) {
       const startSec = boundaries[i];
@@ -228,8 +271,18 @@ export async function POST(req: NextRequest) {
         scenePath,
       ]);
       const buf = await fs.readFile(scenePath);
-      outputScenes.push({ id: scenes[i].id, audioBase64: buf.toString('base64') });
+      outputScenes.push({
+        id: scenes[i].id,
+        audioBase64: buf.toString('base64'),
+        captionTimings: aligned.captionTimingsByScene[scenes[i].id] || [],
+      });
     }
+
+    await fs.writeFile(
+      timingsPath,
+      JSON.stringify(aligned.captionTimingsByScene, null, 2),
+      'utf8'
+    );
 
     const mp3Path = path.join(topicDir, 'voice.mp3');
     await execFileAsync('ffmpeg', [
@@ -245,6 +298,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       scenes: outputScenes,
+      captionTimingsByScene: aligned.captionTimingsByScene,
       cached: false,
       modelUsed,
       voiceName,

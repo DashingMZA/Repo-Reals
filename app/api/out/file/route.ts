@@ -3,81 +3,111 @@ import fs from 'fs/promises';
 import path from 'path';
 import { getTopicDir, sanitizeFileId, sanitizeTopicName } from '@/lib/out-storage';
 
-const ALLOWED_FILES: Record<string, string> = {
-  'voice.mp3': 'audio/mpeg',
-  'video.mp4': 'video/mp4',
-  'facts.md': 'text/markdown; charset=utf-8',
-  'meta.json': 'application/json; charset=utf-8',
-  'README.md': 'text/markdown; charset=utf-8',
-  'project.json': 'application/json; charset=utf-8',
+const TOP_LEVEL_FILES = new Set([
+  'facts.md',
+  'meta.json',
+  'README.md',
+  'project.json',
+  'voice.mp3',
+  'video.mp4',
+  'owner.png',
+  'card.png',
+]);
+
+const CONTENT_TYPES: Record<string, string> = {
+  '.md': 'text/markdown; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.mp3': 'audio/mpeg',
+  '.mp4': 'video/mp4',
+  '.png': 'image/png',
+  '.wav': 'audio/wav',
 };
 
 export async function GET(req: NextRequest) {
   try {
-    const { searchParams } = new URL(req.url);
-    const topicName = sanitizeTopicName(searchParams.get('topic') ?? '');
-    const fileName = searchParams.get('name');
+    const topicParam = req.nextUrl.searchParams.get('topic') ?? '';
+    const nameParam = req.nextUrl.searchParams.get('name');
+    const topicName = sanitizeTopicName(topicParam);
     const topicDir = getTopicDir(topicName);
 
-    if (!fileName) {
-      const entries: Array<{ name: string; exists: boolean; sizeBytes: number }> = [];
-      for (const name of Object.keys(ALLOWED_FILES)) {
-        try {
-          const stat = await fs.stat(path.join(topicDir, name));
-          entries.push({ name, exists: true, sizeBytes: stat.size });
-        } catch {
-          entries.push({ name, exists: false, sizeBytes: 0 });
-        }
-      }
+    if (!nameParam) {
+      const files = await Promise.all(
+        ['facts.md', 'meta.json', 'README.md', 'voice.mp3', 'video.mp4'].map(async (name) => {
+          try {
+            const stat = await fs.stat(path.join(topicDir, name));
+            return { name, exists: stat.isFile() && stat.size > 0, sizeBytes: stat.size };
+          } catch {
+            return { name, exists: false, sizeBytes: 0 };
+          }
+        })
+      );
 
       let cachedScenes: string[] = [];
+      const audioDir = path.join(topicDir, 'audio');
       try {
-        const audioFiles = await fs.readdir(path.join(topicDir, 'audio'));
-        cachedScenes = audioFiles
-          .filter((f) => f.endsWith('.wav') && f !== 'master_full.wav')
-          .map((f) => f.replace(/\.wav$/, ''));
+        const entries = await fs.readdir(audioDir);
+        cachedScenes = entries
+          .filter((e) => e.endsWith('.wav') && e !== 'master_full.wav')
+          .map((e) => e.replace(/\.wav$/, ''));
       } catch {
         cachedScenes = [];
       }
 
+      let captionTimings: Record<string, Array<{ startSec: number; endSec: number }>> | null = null;
+      try {
+        const raw = await fs.readFile(path.join(audioDir, 'timings.json'), 'utf8');
+        captionTimings = JSON.parse(raw) as Record<
+          string,
+          Array<{ startSec: number; endSec: number }>
+        >;
+      } catch {
+        captionTimings = null;
+      }
+
       return NextResponse.json({
         topicName,
-        directory: `out/repo-research/${topicName}`,
-        files: entries,
+        files,
         cachedScenes,
+        captionTimings,
       });
     }
 
-    if (fileName.startsWith('audio/') && fileName.endsWith('.wav')) {
-      const rawId = fileName.slice('audio/'.length, -'.wav'.length);
-      const safeId = sanitizeFileId(rawId);
-      const wavData = await fs.readFile(path.join(topicDir, 'audio', `${safeId}.wav`));
-      return new NextResponse(wavData, {
-        status: 200,
-        headers: {
-          'Content-Type': 'audio/wav',
-          'Cache-Control': 'no-store',
-        },
-      });
+    const cleanName = nameParam.trim();
+    let targetPath = '';
+
+    if (cleanName === 'audio/timings.json') {
+      targetPath = path.join(topicDir, 'audio', 'timings.json');
+    } else if (cleanName.startsWith('audio/') && cleanName.endsWith('.wav')) {
+      const sceneId = sanitizeFileId(cleanName.slice('audio/'.length, -'.wav'.length));
+      targetPath = path.join(topicDir, 'audio', `${sceneId}.wav`);
+    } else if (TOP_LEVEL_FILES.has(cleanName)) {
+      targetPath = path.join(topicDir, cleanName);
+    } else {
+      return NextResponse.json({ error: 'Invalid file name.' }, { status: 400 });
     }
 
-    const mime = ALLOWED_FILES[fileName];
-    if (!mime) {
-      return NextResponse.json({ error: 'File not allowed' }, { status: 400 });
+    const resolved = path.resolve(targetPath);
+    if (!resolved.startsWith(topicDir + path.sep)) {
+      return NextResponse.json({ error: 'Invalid file path.' }, { status: 400 });
     }
 
-    const targetPath = path.join(topicDir, fileName);
-    const data = await fs.readFile(targetPath);
+    const buf = await fs.readFile(resolved);
+    const ext = path.extname(resolved).toLowerCase();
+    const contentType = CONTENT_TYPES[ext] || 'application/octet-stream';
 
-    return new NextResponse(data, {
+    return new NextResponse(buf, {
       status: 200,
       headers: {
-        'Content-Type': mime,
-        'Content-Disposition': `attachment; filename="${topicName}-${fileName}"`,
+        'Content-Type': contentType,
         'Cache-Control': 'no-store',
+        ...(ext === '.mp4' || ext === '.mp3'
+          ? { 'Content-Disposition': `attachment; filename="${topicName}-${path.basename(resolved)}"` }
+          : {}),
       },
     });
-  } catch {
-    return NextResponse.json({ error: 'File not found' }, { status: 404 });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'File lookup failed';
+    const status = message.includes('ENOENT') ? 404 : 400;
+    return NextResponse.json({ error: message }, { status });
   }
 }
