@@ -36,7 +36,7 @@ export function scheduleSfxAtTime(
 ): void {
   const start = Math.max(0, whenSec);
   const master = ctx.createGain();
-  master.gain.setValueAtTime(0.28 * gainMultiplier, start);
+  master.gain.setValueAtTime(0.14 * gainMultiplier, start);
   master.connect(destination);
 
   if (sound === 'mallet') {

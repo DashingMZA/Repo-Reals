@@ -4,7 +4,6 @@ import {
   FPS,
   OUTRO_HOLD_FRAMES,
   PADDING_FRAMES,
-  SCENE_SOUND_LEAD_FRAMES,
 } from './sendcms-preset';
 import { filterSfxCues, SfxCue } from './audio-engine';
 
@@ -52,11 +51,6 @@ export function computeTimeline(
       startFrame: start,
       durationFrames,
       speechFrames,
-    });
-
-    rawCues.push({
-      frame: Math.max(0, start - SCENE_SOUND_LEAD_FRAMES),
-      sound: 'mallet',
     });
 
     for (const [share, sound] of scene.reveals) {
