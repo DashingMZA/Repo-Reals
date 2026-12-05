@@ -3,6 +3,8 @@ import { RepoVideoProject } from './video-types';
 export const FPS = 30;
 export const PADDING_FRAMES = 10;
 export const BUFFER_FRAMES = 3;
+export const TRANSITION_FRAMES = 6;
+export const VOICE_TAIL_FRAMES = 6;
 export const OUTRO_HOLD_FRAMES = 40;
 export const SCENE_SOUND_LEAD_FRAMES = 3;
 

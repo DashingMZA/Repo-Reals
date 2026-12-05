@@ -214,11 +214,16 @@ export function StudioWorkspace() {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       audioCtxRef.current = new AudioCtx();
     }
-    if (audioCtxRef.current.state === 'suspended') {
-      void audioCtxRef.current.resume();
-    }
     return audioCtxRef.current;
   }, []);
+
+  const ensureAudioContextReady = useCallback(async () => {
+    const ctx = ensureAudioContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => undefined);
+    }
+    return ctx;
+  }, [ensureAudioContext]);
 
   const stopActiveAudio = useCallback(() => {
     for (const node of activeNodesRef.current) {
@@ -406,15 +411,15 @@ export function StudioWorkspace() {
   }, [timeline.totalFrames]);
 
   const schedulePlaybackFromFrame = useCallback(
-    (startFrame: number, activeTimeline = timeline) => {
+    async (startFrame: number, activeTimeline = timeline) => {
       stopActiveAudio();
       if (isMuted) {
         playAudioCtxAnchorRef.current = null;
         return;
       }
 
-      const ctx = ensureAudioContext();
-      const now = ctx.currentTime + 0.04;
+      const ctx = await ensureAudioContextReady();
+      const now = ctx.currentTime + 0.05;
       playAudioCtxAnchorRef.current = { audioStartSec: now, startFrame };
 
       const masterGain = ctx.createGain();
@@ -422,15 +427,16 @@ export function StudioWorkspace() {
       masterGain.connect(ctx.destination);
       activeNodesRef.current.push(masterGain);
 
-      // Schedule each scene's TTS AudioBuffer
+      // Schedule each scene's voice right after its transition-in completes (voiceOffsetFrames)
       for (const st of activeTimeline.scenes) {
         const buffer = audioBuffersRef.current[st.index];
         if (!buffer) continue;
-        const sceneEndFrame = st.startFrame + st.durationFrames;
-        if (sceneEndFrame <= startFrame) continue;
+        const voiceStartFrame = st.startFrame + st.voiceOffsetFrames;
+        const voiceEndFrame = voiceStartFrame + st.speechFrames;
+        if (voiceEndFrame <= startFrame) continue;
 
-        const offsetSec = Math.max(0, (startFrame - st.startFrame) / FPS);
-        const delaySec = Math.max(0, (st.startFrame - startFrame) / FPS);
+        const offsetSec = Math.max(0, (startFrame - voiceStartFrame) / FPS);
+        const delaySec = Math.max(0, (voiceStartFrame - startFrame) / FPS);
         if (offsetSec < buffer.duration) {
           const src = ctx.createBufferSource();
           src.buffer = buffer;
@@ -447,7 +453,7 @@ export function StudioWorkspace() {
         scheduleSfxAtTime(ctx, masterGain, cue.sound, now + delaySec, cue.gain);
       }
     },
-    [ensureAudioContext, isMuted, stopActiveAudio, timeline]
+    [ensureAudioContextReady, isMuted, stopActiveAudio, timeline]
   );
 
   useEffect(() => {
@@ -515,7 +521,7 @@ export function StudioWorkspace() {
       }
     }
 
-    schedulePlaybackFromFrame(startFrom, updatedTimeline);
+    await schedulePlaybackFromFrame(startFrom, updatedTimeline);
     setPlaybackEpoch((e) => e + 1);
     setIsPlaying(true);
   };
@@ -523,8 +529,9 @@ export function StudioWorkspace() {
   const handleSeekFrame = (frame: number) => {
     setCurrentFrame(frame);
     if (isPlaying) {
-      schedulePlaybackFromFrame(frame);
-      setPlaybackEpoch((e) => e + 1);
+      void schedulePlaybackFromFrame(frame).then(() => {
+        setPlaybackEpoch((e) => e + 1);
+      });
     }
   };
 
@@ -542,35 +549,36 @@ export function StudioWorkspace() {
       playAudioCtxAnchorRef.current = null;
       stopActiveAudio();
     } else if (isPlaying) {
-      // schedulePlaybackFromFrame reads state closure; call setTimeout 0 or direct unmuted playback sync
-      const ctx = ensureAudioContext();
-      const now = ctx.currentTime + 0.04;
-      playAudioCtxAnchorRef.current = { audioStartSec: now, startFrame: currentFrame };
-      const masterGain = ctx.createGain();
-      masterGain.gain.setValueAtTime(1, now);
-      masterGain.connect(ctx.destination);
-      activeNodesRef.current.push(masterGain);
+      void ensureAudioContextReady().then((ctx) => {
+        const now = ctx.currentTime + 0.05;
+        playAudioCtxAnchorRef.current = { audioStartSec: now, startFrame: currentFrame };
+        const masterGain = ctx.createGain();
+        masterGain.gain.setValueAtTime(1, now);
+        masterGain.connect(ctx.destination);
+        activeNodesRef.current.push(masterGain);
 
-      for (const st of timeline.scenes) {
-        const buffer = audioBuffersRef.current[st.index];
-        if (!buffer) continue;
-        const sceneEndFrame = st.startFrame + st.durationFrames;
-        if (sceneEndFrame <= currentFrame) continue;
-        const offsetSec = Math.max(0, (currentFrame - st.startFrame) / FPS);
-        const delaySec = Math.max(0, (st.startFrame - currentFrame) / FPS);
-        if (offsetSec < buffer.duration) {
-          const src = ctx.createBufferSource();
-          src.buffer = buffer;
-          src.connect(masterGain);
-          src.start(now + delaySec, offsetSec);
-          activeNodesRef.current.push(src);
+        for (const st of timeline.scenes) {
+          const buffer = audioBuffersRef.current[st.index];
+          if (!buffer) continue;
+          const voiceStartFrame = st.startFrame + st.voiceOffsetFrames;
+          const voiceEndFrame = voiceStartFrame + st.speechFrames;
+          if (voiceEndFrame <= currentFrame) continue;
+          const offsetSec = Math.max(0, (currentFrame - voiceStartFrame) / FPS);
+          const delaySec = Math.max(0, (voiceStartFrame - currentFrame) / FPS);
+          if (offsetSec < buffer.duration) {
+            const src = ctx.createBufferSource();
+            src.buffer = buffer;
+            src.connect(masterGain);
+            src.start(now + delaySec, offsetSec);
+            activeNodesRef.current.push(src);
+          }
         }
-      }
-      for (const cue of timeline.sfxCues) {
-        if (cue.frame < currentFrame) continue;
-        scheduleSfxAtTime(ctx, masterGain, cue.sound, now + (cue.frame - currentFrame) / FPS, cue.gain);
-      }
-      setPlaybackEpoch((e) => e + 1);
+        for (const cue of timeline.sfxCues) {
+          if (cue.frame < currentFrame) continue;
+          scheduleSfxAtTime(ctx, masterGain, cue.sound, now + (cue.frame - currentFrame) / FPS, cue.gain);
+        }
+        setPlaybackEpoch((e) => e + 1);
+      });
     }
   };
 
@@ -640,12 +648,12 @@ export function StudioWorkspace() {
     }
   };
 
-  const handlePlayVisualOnly = () => {
+  const handlePlayVisualOnly = async () => {
     const startFrom = currentFrame >= timeline.totalFrames - 2 ? 0 : currentFrame;
     if (startFrom !== currentFrame) {
       setCurrentFrame(startFrom);
     }
-    schedulePlaybackFromFrame(startFrom, timeline);
+    await schedulePlaybackFromFrame(startFrom, timeline);
     setPlaybackEpoch((e) => e + 1);
     setIsPlaying(true);
   };
@@ -702,7 +710,7 @@ export function StudioWorkspace() {
       // Pre-render frame 0 before starting MediaRecorder capture stream
       renderVideoFrame(ctx, activeProject, activeTimeline, 0, channelName, mediaRef.current);
 
-      const audioCtx = ensureAudioContext();
+      const audioCtx = await ensureAudioContextReady();
       const dest = audioCtx.createMediaStreamDestination();
 
       const canvasStream = offscreen.captureStream(FPS);
@@ -735,8 +743,14 @@ export function StudioWorkspace() {
         };
       });
 
+      // Wait until MediaRecorder is actively capturing before anchoring audio/video clocks
+      await new Promise<void>((resolve) => {
+        recorder.onstart = () => resolve();
+        recorder.start(250);
+      });
+
       const totalExportSec = activeTimeline.totalFrames / FPS;
-      const startAudioTime = audioCtx.currentTime + 0.12;
+      const startAudioTime = audioCtx.currentTime + 0.14;
 
       for (const st of activeTimeline.scenes) {
         const buffer = audioBuffersRef.current[st.index];
@@ -744,7 +758,7 @@ export function StudioWorkspace() {
         const src = audioCtx.createBufferSource();
         src.buffer = buffer;
         src.connect(dest);
-        src.start(startAudioTime + st.startFrame / FPS);
+        src.start(startAudioTime + (st.startFrame + st.voiceOffsetFrames) / FPS);
       }
 
       for (const cue of activeTimeline.sfxCues) {
@@ -756,8 +770,6 @@ export function StudioWorkspace() {
           cue.gain
         );
       }
-
-      recorder.start(250);
 
       await new Promise<void>((resolve) => {
         const step = () => {

@@ -105,6 +105,14 @@ export async function POST(req: NextRequest) {
       'Captions must match the narration content, use numerals for numbers, and split into concise chunks using " | " where EVERY chunk is at most 45 characters long.',
       'ctaSubtext must be ONLY a single concise URL/domain (such as the homepage URL or github.com/owner/repo) — NEVER a full sentence.',
       '',
+      'STRICT 6-SCENE STRUCTURE — you MUST return exact 6 scenes in this exact order so narration matches each on-screen visual:',
+      '1. id="01_hook": Opening hook question & quick project overview matching hookQuestion and description.',
+      '2. id="02_pain": Problem Before vs Solution After matching painBefore and painAfter.',
+      '3. id="03_intro": Repository identity, stars/language/license, and the 4 techStack items.',
+      '4. id="04_setup": Technical setup quick-start commands (setupCommands) and embed/config snippet (embedSnippet).',
+      '5. id="05_features": Top 3 key features matching the 3 features cards.',
+      '6. id="06_outro": Closing call to action, GitHub repo URL, live demo link, and license.',
+      '',
       `Repository Metadata: ${JSON.stringify({
         full_name: metaJson.full_name,
         description: metaJson.description,
@@ -126,7 +134,7 @@ export async function POST(req: NextRequest) {
       contents: prompt,
       config: {
         systemInstruction:
-          'Return valid JSON matching the requested schema. Strictly English content only. Keep every caption chunk <= 45 characters separated by " | ". Keep total narration across 6 scenes between 200 and 225 words.',
+          'Return valid JSON matching the requested schema. Strictly English content only. Keep every caption chunk <= 45 characters separated by " | ". Keep total narration across 6 scenes between 200 and 225 words. Follow the exact 6-scene topic order (01_hook, 02_pain, 03_intro, 04_setup, 05_features, 06_outro).',
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,

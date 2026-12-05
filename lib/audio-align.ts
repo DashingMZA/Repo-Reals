@@ -17,7 +17,8 @@ export interface SceneAlignInput {
 }
 
 export interface AlignedSceneResult {
-  splitBoundariesSec: number[]; // length = scenes.length + 1 (0 ... totalDur)
+  sceneRangesSec: Array<{ startSec: number; endSec: number }>;
+  splitBoundariesSec: number[]; // legacy monotonic boundaries
   captionTimingsByScene: Record<string, CaptionTiming[]>;
 }
 
@@ -235,6 +236,7 @@ export async function alignMasterWavToScenes(
 
   // Compute clean cut boundaries between scenes snapped to detected acoustic silence
   const splitBoundariesSec: number[] = [0];
+  const boundarySilences: Array<SilenceInterval | null> = [];
   let prevCut = 0;
 
   for (let i = 1; i < scenes.length; i++) {
@@ -250,40 +252,68 @@ export async function alignMasterWavToScenes(
       gCurr.startSec > prevCut + 1.0 &&
       gCurr.startSec < totalDur - 0.8
     ) {
-      // Ideal split point is just before scene i starts speaking (inside the pause after scene i-1)
       targetCut =
         gCurr.startSec >= gPrev.endSec
-          ? Math.max(gPrev.endSec, gCurr.startSec - 0.08)
+          ? (gPrev.endSec + gCurr.startSec) / 2
           : gCurr.startSec;
     }
 
-    // Snap targetCut to nearest silence interval within +/- 1.1s (or +/- 2.0s if proportional fallback)
     const searchRadius = geminiScenes ? 1.1 : 2.2;
     const candidates = allSilences.filter(
       (s) => s.mid > prevCut + 1.0 && s.mid < totalDur - 1.0 && Math.abs(s.mid - targetCut) <= searchRadius
     );
 
+    let bestSilence: SilenceInterval | null = null;
     let chosenCut = targetCut;
     if (candidates.length > 0) {
       candidates.sort((a, b) => Math.abs(a.mid - targetCut) - Math.abs(b.mid - targetCut));
-      const best = candidates[0];
-      // Cut near the tail of the silence so the incoming scene speaks crisply right as it appears
-      chosenCut = Math.max(best.mid, best.end - 0.08);
+      bestSilence = candidates[0];
+      chosenCut = bestSilence.mid;
     }
 
-    // Enforce monotonic progression with minimum 1.0s per scene
     const maxAllowed = totalDur - (scenes.length - i) * 1.0;
     chosenCut = Math.max(prevCut + 1.0, Math.min(maxAllowed, chosenCut));
     splitBoundariesSec.push(Number(chosenCut.toFixed(3)));
+    boundarySilences.push(bestSilence);
     prevCut = chosenCut;
   }
   splitBoundariesSec.push(Number(totalDur.toFixed(3)));
 
+  // Build trimmed speech-only ranges [startSec, endSec] per scene so dead pauses aren't baked inside WAVs
+  const leadSilence = allSilences.find((s) => s.start < 0.08 && s.end < 2.0);
+  const trailSilence = [...allSilences].reverse().find((s) => s.end > totalDur - 0.12 && s.start > totalDur - 2.0);
+
+  const sceneRangesSec: Array<{ startSec: number; endSec: number }> = [];
+  for (let i = 0; i < scenes.length; i++) {
+    let startSec = splitBoundariesSec[i];
+    let endSec = splitBoundariesSec[i + 1];
+
+    if (i === 0 && leadSilence) {
+      startSec = Math.max(0, leadSilence.end - 0.04);
+    } else if (i > 0 && boundarySilences[i - 1]) {
+      const s = boundarySilences[i - 1]!;
+      startSec = Math.max(splitBoundariesSec[i - 1] + 0.6, s.end - 0.04);
+    }
+
+    if (i < scenes.length - 1 && boundarySilences[i]) {
+      const s = boundarySilences[i]!;
+      endSec = Math.min(splitBoundariesSec[i + 1], Math.max(startSec + 0.8, s.start + 0.08));
+    } else if (i === scenes.length - 1 && trailSilence && trailSilence.start > startSec + 0.8) {
+      endSec = Math.min(totalDur, trailSilence.start + 0.08);
+    }
+
+    endSec = Math.max(startSec + 0.8, endSec);
+    sceneRangesSec.push({
+      startSec: Number(startSec.toFixed(3)),
+      endSec: Number(endSec.toFixed(3)),
+    });
+  }
+
   const captionTimingsByScene: Record<string, CaptionTiming[]> = {};
   for (let i = 0; i < scenes.length; i++) {
     const s = scenes[i];
-    const sliceStart = splitBoundariesSec[i];
-    const sliceEnd = splitBoundariesSec[i + 1];
+    const sliceStart = sceneRangesSec[i].startSec;
+    const sliceEnd = sceneRangesSec[i].endSec;
     const sliceDur = Math.max(0.5, sliceEnd - sliceStart);
     const gScene = geminiScenes?.[i];
 
@@ -300,6 +330,7 @@ export async function alignMasterWavToScenes(
   }
 
   return {
+    sceneRangesSec,
     splitBoundariesSec,
     captionTimingsByScene,
   };

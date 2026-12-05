@@ -1,9 +1,9 @@
 import { CaptionTiming, RepoVideoProject } from './video-types';
 import {
-  BUFFER_FRAMES,
   FPS,
   OUTRO_HOLD_FRAMES,
-  PADDING_FRAMES,
+  TRANSITION_FRAMES,
+  VOICE_TAIL_FRAMES,
 } from './sendcms-preset';
 import { filterSfxCues, SfxCue } from './audio-engine';
 
@@ -13,6 +13,7 @@ export const VIDEO_HEIGHT = 1920;
 export interface SceneTiming {
   index: number;
   startFrame: number;
+  voiceOffsetFrames: number;
   durationFrames: number;
   speechFrames: number;
 }
@@ -40,22 +41,24 @@ export function computeTimeline(
   for (let i = 0; i < project.scenes.length; i++) {
     const scene = project.scenes[i];
     const audioSec = sceneAudioDurationsSec[i] ?? scene.defaultDurationSec;
-    const speechFrames = Math.max(60, Math.round(audioSec * FPS));
-    const manifestFrames = speechFrames + PADDING_FRAMES;
+    const voiceOffsetFrames = i === 0 ? 3 : TRANSITION_FRAMES;
+    const speechFrames = Math.max(60, Math.ceil(audioSec * FPS));
+    const fadeOutFrames = i === lastIndex ? OUTRO_HOLD_FRAMES : TRANSITION_FRAMES;
     const durationFrames =
-      manifestFrames - PADDING_FRAMES + BUFFER_FRAMES + (i === lastIndex ? OUTRO_HOLD_FRAMES : 0);
+      voiceOffsetFrames + speechFrames + VOICE_TAIL_FRAMES + fadeOutFrames;
 
     const start = cursor;
     scenes.push({
       index: i,
       startFrame: start,
+      voiceOffsetFrames,
       durationFrames,
       speechFrames,
     });
 
     for (const [share, sound] of scene.reveals) {
       rawCues.push({
-        frame: start + Math.round(speechFrames * share),
+        frame: start + voiceOffsetFrames + Math.round(speechFrames * share),
         sound,
       });
     }
@@ -257,14 +260,19 @@ export function renderVideoFrame(
   ctx.textBaseline = 'middle';
   ctx.fillText(badgeLabel, VIDEO_WIDTH / 2, badgeY + badgeH / 2 + 1);
 
-  // 3. SceneShell opacity (fade out in last 6 frames; Scene 1 has no fade in at frame 0)
-  const fadeOut = interpolate(
-    localFrame,
-    [sceneTiming.durationFrames - 6, sceneTiming.durationFrames],
-    [1, 0]
-  );
+  // 3. SceneShell opacity (fade in before voice starts; fade out only after voice + tail finishes)
+  const isLastScene = sceneTiming.index === project.scenes.length - 1;
+  const fadeOut = isLastScene
+    ? 1
+    : interpolate(
+        localFrame,
+        [sceneTiming.durationFrames - TRANSITION_FRAMES, sceneTiming.durationFrames],
+        [1, 0]
+      );
   const fadeIn =
-    sceneTiming.index === 0 ? 1 : interpolate(localFrame, [0, 6], [0, 1]);
+    sceneTiming.index === 0
+      ? 1
+      : interpolate(localFrame, [0, TRANSITION_FRAMES], [0, 1]);
   const sceneAlpha = clamp(Math.min(fadeIn, fadeOut));
 
   ctx.save();
@@ -284,7 +292,7 @@ export function renderVideoFrame(
   const revealFrame = (itemIdx: number): number => {
     const entry = scene.reveals[itemIdx];
     if (!entry) return 0;
-    return Math.round(sceneTiming.speechFrames * entry[0]);
+    return sceneTiming.voiceOffsetFrames + Math.round(sceneTiming.speechFrames * entry[0]);
   };
 
   // 4. Scene-Specific Content
@@ -700,10 +708,11 @@ export function renderVideoFrame(
     ctx.restore();
   }
 
-  // 5. SubtitleBox (top: 1520, single-line pill, border #54f0ca60, bg #091925)
+  // 5. SubtitleBox synced relative to voiceOffsetFrames (when scene voice actually starts)
+  const voiceLocalFrame = Math.max(0, localFrame - sceneTiming.voiceOffsetFrames);
   const activeChunk = getActiveCaptionChunk(
     scene.caption,
-    localFrame,
+    voiceLocalFrame,
     sceneTiming.speechFrames,
     scene.captionTimings
   );

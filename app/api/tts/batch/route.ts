@@ -143,12 +143,13 @@ export async function POST(req: NextRequest) {
                 totalDur
               );
               for (let i = 0; i < scenes.length; i++) {
+                const range = aligned.sceneRangesSec[i];
                 await execFileAsync('ffmpeg', [
                   '-y',
                   '-ss',
-                  aligned.splitBoundariesSec[i].toFixed(3),
+                  range.startSec.toFixed(3),
                   '-to',
-                  aligned.splitBoundariesSec[i + 1].toFixed(3),
+                  range.endSec.toFixed(3),
                   '-i',
                   masterPath,
                   '-c:a',
@@ -247,7 +248,7 @@ export async function POST(req: NextRequest) {
       totalDur
     );
 
-    const boundaries = aligned.splitBoundariesSec;
+    const ranges = aligned.sceneRangesSec;
     const outputScenes: Array<{
       id: string;
       audioBase64: string;
@@ -255,8 +256,8 @@ export async function POST(req: NextRequest) {
     }> = [];
 
     for (let i = 0; i < scenes.length; i++) {
-      const startSec = boundaries[i];
-      const endSec = boundaries[i + 1];
+      const startSec = ranges[i].startSec;
+      const endSec = ranges[i].endSec;
       const scenePath = path.join(audioDir, `${scenes[i].id}.wav`);
       await execFileAsync('ffmpeg', [
         '-y',
