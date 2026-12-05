@@ -22,6 +22,7 @@ import {
   renderVideoFrame,
 } from '@/lib/video-renderer';
 import { FPS } from '@/lib/sendcms-preset';
+import { VideoThemeId } from '@/lib/video-themes';
 
 interface VideoPreviewStageProps {
   project: RepoVideoProject;
@@ -35,6 +36,8 @@ interface VideoPreviewStageProps {
   exportProgress: number;
   exportStageLabel: string;
   channelName: string;
+  themeId: VideoThemeId;
+  pitchSemitones: number;
   hasAllAudio: boolean;
   mediaVersion: number;
   onTogglePlay: () => void;
@@ -57,6 +60,8 @@ export function VideoPreviewStage({
   exportProgress,
   exportStageLabel,
   channelName,
+  themeId,
+  pitchSemitones,
   hasAllAudio,
   mediaVersion,
   onTogglePlay,
@@ -79,8 +84,17 @@ export function VideoPreviewStage({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    renderVideoFrame(ctx, project, timeline, currentFrame, channelName, mediaRef.current);
-  }, [project, timeline, currentFrame, channelName, mediaRef, mediaVersion]);
+    renderVideoFrame(
+      ctx,
+      project,
+      timeline,
+      currentFrame,
+      channelName,
+      mediaRef.current,
+      themeId,
+      pitchSemitones
+    );
+  }, [project, timeline, currentFrame, channelName, mediaRef, mediaVersion, themeId, pitchSemitones]);
 
   useEffect(() => {
     const onFullscreenChange = () => {

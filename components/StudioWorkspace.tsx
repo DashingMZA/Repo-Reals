@@ -12,9 +12,12 @@ import {
   GitFork,
   Loader2,
   Mic,
+  Palette,
   Play,
   RefreshCw,
+  RotateCcw,
   Search,
+  SlidersHorizontal,
   Star,
   Terminal,
   Volume2,
@@ -26,8 +29,10 @@ import {
   VIDEO_HEIGHT,
   VIDEO_WIDTH,
   computeTimeline,
+  getPitchRate,
   renderVideoFrame,
 } from '@/lib/video-renderer';
+import { VIDEO_THEME_LIST, VideoThemeId } from '@/lib/video-themes';
 import { decodeWavBase64, scheduleSfxAtTime } from '@/lib/audio-engine';
 import { exportVideoWithWebCodecs } from '@/lib/mp4-exporter';
 import { ExportModalState, ExportVideoModal } from './ExportVideoModal';
@@ -52,6 +57,8 @@ export function StudioWorkspace() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('script');
   const [channelName, setChannelName] = useState('SENDCMS REEL');
   const [voiceName, setVoiceName] = useState<VoiceName>('Kore');
+  const [pitchSemitones, setPitchSemitones] = useState<number>(0);
+  const [themeId, setThemeId] = useState<VideoThemeId>('teal');
 
   // Audio cache per scene index
   const [sceneAudioBase64, setSceneAudioBase64] = useState<Record<number, string>>({});
@@ -196,8 +203,8 @@ export function StudioWorkspace() {
   }, [project.meta.ownerImageUrl, project.meta.cardImageUrl, project.meta.owner, project.meta.repo]);
 
   const timeline = useMemo(
-    () => computeTimeline(project, sceneAudioDurations),
-    [project, sceneAudioDurations]
+    () => computeTimeline(project, sceneAudioDurations, pitchSemitones),
+    [project, sceneAudioDurations, pitchSemitones]
   );
 
   const hasAllAudio = useMemo(
@@ -432,6 +439,8 @@ export function StudioWorkspace() {
       masterGain.connect(ctx.destination);
       activeNodesRef.current.push(masterGain);
 
+      const pitchRate = getPitchRate(pitchSemitones);
+
       // Schedule each scene's voice right after its transition-in completes (voiceOffsetFrames)
       for (const st of activeTimeline.scenes) {
         const buffer = audioBuffersRef.current[st.index];
@@ -440,11 +449,14 @@ export function StudioWorkspace() {
         const voiceEndFrame = voiceStartFrame + st.speechFrames;
         if (voiceEndFrame <= startFrame) continue;
 
-        const offsetSec = Math.max(0, (startFrame - voiceStartFrame) / FPS);
+        const offsetSec = Math.max(0, (startFrame - voiceStartFrame) / FPS) * pitchRate;
         const delaySec = Math.max(0, (voiceStartFrame - startFrame) / FPS);
         if (offsetSec < buffer.duration) {
           const src = ctx.createBufferSource();
           src.buffer = buffer;
+          if (pitchSemitones !== 0) {
+            src.detune.value = pitchSemitones * 100;
+          }
           src.connect(masterGain);
           src.start(now + delaySec, offsetSec);
           activeNodesRef.current.push(src);
@@ -458,7 +470,7 @@ export function StudioWorkspace() {
         scheduleSfxAtTime(ctx, masterGain, cue.sound, now + delaySec, cue.gain);
       }
     },
-    [ensureAudioContextReady, isMuted, stopActiveAudio, timeline]
+    [ensureAudioContextReady, isMuted, pitchSemitones, stopActiveAudio, timeline]
   );
 
   useEffect(() => {
@@ -522,7 +534,7 @@ export function StudioWorkspace() {
         for (const [k, buf] of Object.entries(synthResult.buffers)) {
           durMap[Number(k)] = buf.duration;
         }
-        updatedTimeline = computeTimeline(project, durMap);
+        updatedTimeline = computeTimeline(project, durMap, pitchSemitones);
       }
     }
 
@@ -562,17 +574,21 @@ export function StudioWorkspace() {
         masterGain.connect(ctx.destination);
         activeNodesRef.current.push(masterGain);
 
+        const pitchRate = getPitchRate(pitchSemitones);
         for (const st of timeline.scenes) {
           const buffer = audioBuffersRef.current[st.index];
           if (!buffer) continue;
           const voiceStartFrame = st.startFrame + st.voiceOffsetFrames;
           const voiceEndFrame = voiceStartFrame + st.speechFrames;
           if (voiceEndFrame <= currentFrame) continue;
-          const offsetSec = Math.max(0, (currentFrame - voiceStartFrame) / FPS);
+          const offsetSec = Math.max(0, (currentFrame - voiceStartFrame) / FPS) * pitchRate;
           const delaySec = Math.max(0, (voiceStartFrame - currentFrame) / FPS);
           if (offsetSec < buffer.duration) {
             const src = ctx.createBufferSource();
             src.buffer = buffer;
+            if (pitchSemitones !== 0) {
+              src.detune.value = pitchSemitones * 100;
+            }
             src.connect(masterGain);
             src.start(now + delaySec, offsetSec);
             activeNodesRef.current.push(src);
@@ -595,6 +611,18 @@ export function StudioWorkspace() {
     setSceneAudioBase64({});
     setSceneAudioDurations({});
     audioBuffersRef.current = {};
+  };
+
+  const handlePitchChange = (nextPitch: number) => {
+    const clamped = Math.max(-4, Math.min(4, Math.round(nextPitch * 2) / 2));
+    if (isPlaying) {
+      setIsPlaying(false);
+      playAudioCtxAnchorRef.current = null;
+      stopActiveAudio();
+    }
+    setPitchSemitones(clamped);
+    const nextTimeline = computeTimeline(project, sceneAudioDurations, clamped);
+    setCurrentFrame((prev) => Math.min(prev, Math.max(0, nextTimeline.totalFrames - 1)));
   };
 
   const handleUpdateSceneField = (
@@ -707,7 +735,7 @@ export function StudioWorkspace() {
               : s
           ),
         };
-        activeTimeline = computeTimeline(activeProject, durMap);
+        activeTimeline = computeTimeline(activeProject, durMap, pitchSemitones);
       }
       // If TTS returned quota error, continue exporting visual + SFX video instead of blocking
     }
@@ -812,6 +840,8 @@ export function StudioWorkspace() {
           audioBuffers: audioBuffersRef.current,
           channelName,
           media: mediaRef.current,
+          themeId,
+          pitchSemitones,
           signal: abortController.signal,
           onProgress: (info) => {
             setExportProgress(info.percent / 100);
@@ -846,7 +876,16 @@ export function StudioWorkspace() {
         offscreen.height = VIDEO_HEIGHT;
         const ctx = offscreen.getContext('2d');
         if (!ctx) throw new Error('Could not initialize 2D export context');
-        renderVideoFrame(ctx, activeProject, activeTimeline, 0, channelName, mediaRef.current);
+        renderVideoFrame(
+          ctx,
+          activeProject,
+          activeTimeline,
+          0,
+          channelName,
+          mediaRef.current,
+          themeId,
+          pitchSemitones
+        );
 
         const audioCtx = await ensureAudioContextReady();
         const dest = audioCtx.createMediaStreamDestination();
@@ -883,6 +922,9 @@ export function StudioWorkspace() {
           if (!buffer) continue;
           const src = audioCtx.createBufferSource();
           src.buffer = buffer;
+          if (pitchSemitones !== 0) {
+            src.detune.value = pitchSemitones * 100;
+          }
           src.connect(dest);
           src.start(startAudioTime + (st.startFrame + st.voiceOffsetFrames) / FPS);
         }
@@ -905,7 +947,16 @@ export function StudioWorkspace() {
             }
             const elapsedSec = Math.max(0, audioCtx.currentTime - startAudioTime);
             const frame = Math.min(totalFrames - 1, Math.floor(elapsedSec * FPS));
-            renderVideoFrame(ctx, activeProject, activeTimeline, frame, channelName, mediaRef.current);
+            renderVideoFrame(
+              ctx,
+              activeProject,
+              activeTimeline,
+              frame,
+              channelName,
+              mediaRef.current,
+              themeId,
+              pitchSemitones
+            );
             const pct = Math.min(95, Math.max(1, Math.round(((frame + 1) / totalFrames) * 95)));
             const stageText = `Rendering frame ${frame + 1} of ${totalFrames} (${VIDEO_WIDTH}×${VIDEO_HEIGHT})...`;
             setExportProgress(pct / 100);
@@ -1261,7 +1312,102 @@ export function StudioWorkspace() {
                     </div>
                   </div>
 
-                  <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+                  {/* TTS Pitch Slider */}
+                  <div className="flex flex-col gap-2 pt-2 border-t border-slate-800/80">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="tts-pitch-slider"
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5 text-teal-400" />
+                        <span>AI Voice Pitch</span>
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs tabular-nums text-teal-300">
+                          {pitchSemitones > 0
+                            ? `+${pitchSemitones.toFixed(1)} st`
+                            : pitchSemitones < 0
+                              ? `${pitchSemitones.toFixed(1)} st`
+                              : '0.0 st (Natural)'}
+                        </span>
+                        {pitchSemitones !== 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handlePitchChange(0)}
+                            title="Reset pitch to natural"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-300 cursor-pointer transition-colors"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <input
+                      id="tts-pitch-slider"
+                      type="range"
+                      min={-4}
+                      max={4}
+                      step={0.5}
+                      value={pitchSemitones}
+                      onChange={(e) => handlePitchChange(Number(e.target.value))}
+                      className="w-full accent-teal-400 cursor-pointer h-1.5 bg-slate-800 rounded-lg"
+                    />
+
+                    <div className="flex items-center justify-between text-[11px] font-mono text-slate-500">
+                      <span>-4.0 Deeper</span>
+                      <span>0.0 Default</span>
+                      <span>+4.0 Higher</span>
+                    </div>
+                  </div>
+
+                  {/* Style Theme Switcher */}
+                  <div className="flex flex-col gap-2 pt-2 border-t border-slate-800/80">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400">
+                        <Palette className="w-3.5 h-3.5 text-teal-400" />
+                        <span>Style Theme</span>
+                      </span>
+                      <span className="text-[11px] font-mono text-slate-400">
+                        {VIDEO_THEME_LIST.find((t) => t.id === themeId)?.tagline}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {VIDEO_THEME_LIST.map((themeOption) => {
+                        const isSelected = themeId === themeOption.id;
+                        return (
+                          <button
+                            key={themeOption.id}
+                            type="button"
+                            onClick={() => setThemeId(themeOption.id)}
+                            aria-pressed={isSelected}
+                            className={`flex items-center gap-2.5 px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'bg-slate-800 border-teal-400 text-white'
+                                : 'bg-[#0B0F17] border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+                            }`}
+                          >
+                            <span className="flex items-center -space-x-1 shrink-0" aria-hidden="true">
+                              {themeOption.swatches.map((hex, idx) => (
+                                <span
+                                  key={idx}
+                                  className="w-3 h-3 rounded-full border border-slate-900/80"
+                                  style={{ backgroundColor: hex }}
+                                />
+                              ))}
+                            </span>
+                            <span className="text-xs font-semibold truncate">
+                              {themeOption.label}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pt-2 border-t border-slate-800/80">
                     <div className="flex flex-col gap-1 flex-1 sm:max-w-[200px]">
                       <label
                         htmlFor="channel-badge-input"
@@ -1561,6 +1707,8 @@ export function StudioWorkspace() {
             exportProgress={exportProgress}
             exportStageLabel={exportStageLabel}
             channelName={channelName}
+            themeId={themeId}
+            pitchSemitones={pitchSemitones}
             hasAllAudio={hasAllAudio}
             mediaVersion={mediaTick}
             onTogglePlay={handleTogglePlay}

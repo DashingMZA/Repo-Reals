@@ -9,6 +9,7 @@ import {
   renderVideoFrame,
 } from './video-renderer';
 import { scheduleSfxAtTime } from './audio-engine';
+import { VideoThemeId } from './video-themes';
 
 export interface ExportProgressInfo {
   currentFrame: number;
@@ -63,6 +64,7 @@ export async function findSupportedVideoConfig(): Promise<VideoEncoderConfig | n
 async function renderMixedOfflineAudio(
   timeline: TimelinePlan,
   audioBuffers: Record<number, AudioBuffer>,
+  pitchSemitones = 0,
   sampleRate = 48000
 ): Promise<AudioBuffer> {
   const durationSec = Math.max(0.5, timeline.totalFrames / FPS);
@@ -78,6 +80,9 @@ async function renderMixedOfflineAudio(
     if (!buffer) continue;
     const src = offlineCtx.createBufferSource();
     src.buffer = buffer;
+    if (pitchSemitones !== 0) {
+      src.detune.value = pitchSemitones * 100;
+    }
     src.connect(masterGain);
     src.start((st.startFrame + st.voiceOffsetFrames) / FPS);
   }
@@ -95,10 +100,22 @@ export async function exportVideoWithWebCodecs(params: {
   audioBuffers: Record<number, AudioBuffer>;
   channelName: string;
   media: LoadedMedia;
+  themeId?: VideoThemeId;
+  pitchSemitones?: number;
   signal: AbortSignal;
   onProgress: (info: ExportProgressInfo) => void;
 }): Promise<WebCodecsExportResult> {
-  const { project, timeline, audioBuffers, channelName, media, signal, onProgress } = params;
+  const {
+    project,
+    timeline,
+    audioBuffers,
+    channelName,
+    media,
+    themeId = 'teal',
+    pitchSemitones = 0,
+    signal,
+    onProgress,
+  } = params;
 
   const videoConfig = await findSupportedVideoConfig();
   if (!videoConfig) {
@@ -125,7 +142,7 @@ export async function exportVideoWithWebCodecs(params: {
     stageText: 'Mixing studio audio track (48kHz)...',
   });
 
-  const mixedAudio = await renderMixedOfflineAudio(timeline, audioBuffers, 48000);
+  const mixedAudio = await renderMixedOfflineAudio(timeline, audioBuffers, pitchSemitones, 48000);
   if (signal.aborted) {
     throw new DOMException('Render cancelled', 'AbortError');
   }
@@ -213,7 +230,7 @@ export async function exportVideoWithWebCodecs(params: {
       }
       if (fatalEncoderError) throw fatalEncoderError;
 
-      renderVideoFrame(ctx, project, timeline, frame, channelName, media);
+      renderVideoFrame(ctx, project, timeline, frame, channelName, media, themeId, pitchSemitones);
 
       const videoFrame = new VideoFrame(offscreen, {
         timestamp: Math.round((frame * 1_000_000) / FPS),
