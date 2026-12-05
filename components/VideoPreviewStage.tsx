@@ -176,18 +176,14 @@ export function VideoPreviewStage({
             {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
           </button>
 
-          {(isGeneratingAudio || isExporting) && (
+          {isGeneratingAudio && (
             <div className="absolute inset-0 bg-slate-950/85 flex flex-col items-center justify-center px-6 text-center gap-3">
               <Loader2 className="w-8 h-8 text-teal-400 animate-spin" />
               <p className="text-sm font-semibold text-slate-100">
-                {isExporting
-                  ? exportStageLabel || `Rendering 1080x1920 Video (${Math.round(exportProgress * 100)}%)`
-                  : audioProgressLabel || 'Synthesizing English Voiceover...'}
+                {audioProgressLabel || 'Synthesizing English Voiceover...'}
               </p>
               <p className="text-xs text-slate-400 max-w-xs">
-                {isExporting
-                  ? `Saving MP4 to out/repo-research/${project.meta.topicName}/video.mp4`
-                  : `Saving WAV + voice.mp3 to out/repo-research/${project.meta.topicName}/`}
+                Saving WAV + voice.mp3 to out/repo-research/{project.meta.topicName}/
               </p>
             </div>
           )}

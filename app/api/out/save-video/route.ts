@@ -15,6 +15,7 @@ export async function POST(req: NextRequest) {
     const uploadId = sanitizeFileId(String(formData.get('uploadId') ?? 'default'));
     const chunkIndex = Math.max(0, Number(formData.get('chunkIndex') ?? 0));
     const totalChunks = Math.max(1, Number(formData.get('totalChunks') ?? 1));
+    const format = String(formData.get('format') ?? 'webm').toLowerCase();
     const file = formData.get('video');
 
     if (!(file instanceof Blob)) {
@@ -33,37 +34,58 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, chunkIndex, partial: true });
     }
 
-    const mergedWebmPath = path.join(tmpDir, 'merged.webm');
     const chunks: Buffer[] = [];
     for (let i = 0; i < totalChunks; i++) {
       const part = await fs.readFile(path.join(tmpDir, `chunk_${String(i).padStart(4, '0')}`));
       chunks.push(part);
     }
-    await fs.writeFile(mergedWebmPath, Buffer.concat(chunks));
 
+    const isMp4Input = format === 'mp4' || (file instanceof File && file.name.toLowerCase().endsWith('.mp4'));
     const mp4Path = path.join(topicDir, 'video.mp4');
-    await execFileAsync('ffmpeg', [
-      '-y',
-      '-i',
-      mergedWebmPath,
-      '-c:v',
-      'libx264',
-      '-preset',
-      'veryfast',
-      '-crf',
-      '22',
-      '-pix_fmt',
-      'yuv420p',
-      '-r',
-      '30',
-      '-c:a',
-      'aac',
-      '-b:a',
-      '128k',
-      '-movflags',
-      '+faststart',
-      mp4Path,
-    ]);
+
+    if (isMp4Input) {
+      const mergedMp4Path = path.join(tmpDir, 'merged.mp4');
+      await fs.writeFile(mergedMp4Path, Buffer.concat(chunks));
+      try {
+        await execFileAsync('ffmpeg', [
+          '-y',
+          '-i',
+          mergedMp4Path,
+          '-c',
+          'copy',
+          '-movflags',
+          '+faststart',
+          mp4Path,
+        ]);
+      } catch {
+        await fs.copyFile(mergedMp4Path, mp4Path);
+      }
+    } else {
+      const mergedWebmPath = path.join(tmpDir, 'merged.webm');
+      await fs.writeFile(mergedWebmPath, Buffer.concat(chunks));
+      await execFileAsync('ffmpeg', [
+        '-y',
+        '-i',
+        mergedWebmPath,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'fast',
+        '-crf',
+        '18',
+        '-pix_fmt',
+        'yuv420p',
+        '-r',
+        '30',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-movflags',
+        '+faststart',
+        mp4Path,
+      ]);
+    }
 
     const stat = await fs.stat(mp4Path);
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
@@ -75,7 +97,7 @@ export async function POST(req: NextRequest) {
       sizeBytes: stat.size,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Failed to transcode video.mp4';
+    const message = err instanceof Error ? err.message : 'Failed to save video.mp4';
     console.error('[api/out/save-video] error:', message);
     return NextResponse.json({ error: message }, { status: 500 });
   }

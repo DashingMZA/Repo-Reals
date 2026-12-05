@@ -29,6 +29,8 @@ import {
   renderVideoFrame,
 } from '@/lib/video-renderer';
 import { decodeWavBase64, scheduleSfxAtTime } from '@/lib/audio-engine';
+import { exportVideoWithWebCodecs } from '@/lib/mp4-exporter';
+import { ExportModalState, ExportVideoModal } from './ExportVideoModal';
 import { VideoPreviewStage } from './VideoPreviewStage';
 
 type WorkspaceTab = 'preview' | 'script' | 'facts' | 'setup';
@@ -73,6 +75,9 @@ export function StudioWorkspace() {
   const [exportProgress, setExportProgress] = useState(0);
   const [exportStageLabel, setExportStageLabel] = useState('');
   const [exportMessage, setExportMessage] = useState<string | null>(null);
+  const [exportModal, setExportModal] = useState<ExportModalState>({ status: 'closed' });
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const exportObjectUrlRef = useRef<string | null>(null);
   const [savedOutFiles, setSavedOutFiles] = useState<
     Array<{ name: string; exists: boolean; sizeBytes: number }>
   >([]);
@@ -658,12 +663,28 @@ export function StudioWorkspace() {
     setIsPlaying(true);
   };
 
+  const handleCancelRender = useCallback(() => {
+    exportAbortRef.current?.abort();
+  }, []);
+
+  const handleCloseExportModal = useCallback(() => {
+    if (exportObjectUrlRef.current) {
+      URL.revokeObjectURL(exportObjectUrlRef.current);
+      exportObjectUrlRef.current = null;
+    }
+    setExportModal({ status: 'closed' });
+  }, []);
+
   const handleExportVideo = async () => {
     if (isExporting) return;
     setIsPlaying(false);
     playAudioCtxAnchorRef.current = null;
     stopActiveAudio();
     setExportMessage(null);
+    if (exportObjectUrlRef.current) {
+      URL.revokeObjectURL(exportObjectUrlRef.current);
+      exportObjectUrlRef.current = null;
+    }
 
     const missing = project.scenes
       .map((_, i) => i)
@@ -691,190 +712,284 @@ export function StudioWorkspace() {
       // If TTS returned quota error, continue exporting visual + SFX video instead of blocking
     }
 
-    if (typeof MediaRecorder === 'undefined') {
-      setTtsError('MediaRecorder video export is not supported in this browser.');
-      return;
-    }
+    const abortController = new AbortController();
+    exportAbortRef.current = abortController;
+    const totalFrames = Math.max(1, activeTimeline.totalFrames);
 
     setIsExporting(true);
     setExportProgress(0);
     setExportStageLabel('');
+    setExportModal({
+      status: 'rendering',
+      currentFrame: 0,
+      totalFrames,
+      percent: 1,
+      stageText: `Preparing ${VIDEO_WIDTH}×${VIDEO_HEIGHT} render...`,
+    });
 
-    try {
-      const offscreen = document.createElement('canvas');
-      offscreen.width = VIDEO_WIDTH;
-      offscreen.height = VIDEO_HEIGHT;
-      const ctx = offscreen.getContext('2d');
-      if (!ctx) throw new Error('Could not initialize 2D export context');
+    type SaveVideoResponse = {
+      ok?: boolean;
+      downloadUrl?: string;
+      relativePath?: string;
+      sizeBytes?: number;
+      error?: string;
+    };
 
-      // Pre-render frame 0 before starting MediaRecorder capture stream
-      renderVideoFrame(ctx, activeProject, activeTimeline, 0, channelName, mediaRef.current);
-
-      const audioCtx = await ensureAudioContextReady();
-      const dest = audioCtx.createMediaStreamDestination();
-
-      const canvasStream = offscreen.captureStream(FPS);
-      const combinedStream = new MediaStream([
-        ...canvasStream.getVideoTracks(),
-        ...dest.stream.getAudioTracks(),
-      ]);
-
-      const mimeCandidates = [
-        'video/webm;codecs=vp9,opus',
-        'video/webm;codecs=vp8,opus',
-        'video/webm',
-      ];
-      const mimeType =
-        mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
-
-      const recorder = new MediaRecorder(combinedStream, {
-        mimeType,
-        videoBitsPerSecond: 2_500_000,
-      });
-
-      const chunks: Blob[] = [];
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) chunks.push(ev.data);
-      };
-
-      const recordingDone = new Promise<Blob>((resolve) => {
-        recorder.onstop = () => {
-          resolve(new Blob(chunks, { type: mimeType }));
-        };
-      });
-
-      // Wait until MediaRecorder is actively capturing before anchoring audio/video clocks
-      await new Promise<void>((resolve) => {
-        recorder.onstart = () => resolve();
-        recorder.start(250);
-      });
-
-      const totalExportSec = activeTimeline.totalFrames / FPS;
-      const startAudioTime = audioCtx.currentTime + 0.14;
-
-      for (const st of activeTimeline.scenes) {
-        const buffer = audioBuffersRef.current[st.index];
-        if (!buffer) continue;
-        const src = audioCtx.createBufferSource();
-        src.buffer = buffer;
-        src.connect(dest);
-        src.start(startAudioTime + (st.startFrame + st.voiceOffsetFrames) / FPS);
-      }
-
-      for (const cue of activeTimeline.sfxCues) {
-        scheduleSfxAtTime(
-          audioCtx,
-          dest,
-          cue.sound,
-          startAudioTime + cue.frame / FPS,
-          cue.gain
-        );
-      }
-
-      await new Promise<void>((resolve) => {
-        const step = () => {
-          // Lock video frame progression strictly to AudioContext hardware sample clock
-          const elapsedSec = Math.max(0, audioCtx.currentTime - startAudioTime);
-          const frame = Math.min(
-            activeTimeline.totalFrames - 1,
-            Math.floor(elapsedSec * FPS)
-          );
-          renderVideoFrame(
-            ctx,
-            activeProject,
-            activeTimeline,
-            frame,
-            channelName,
-            mediaRef.current
-          );
-          setExportProgress(Math.min(1, elapsedSec / Math.max(0.1, totalExportSec)));
-
-          if (elapsedSec >= totalExportSec) {
-            resolve();
-            return;
-          }
-          requestAnimationFrame(step);
-        };
-        requestAnimationFrame(step);
-      });
-
-      recorder.stop();
-      const blob = await recordingDone;
-
+    const uploadChunksToServer = async (
+      uploadBlob: Blob,
+      format: 'mp4' | 'webm'
+    ): Promise<SaveVideoResponse | null> => {
       const CHUNK_SIZE = 2 * 1024 * 1024;
-      const totalChunks = Math.max(1, Math.ceil(blob.size / CHUNK_SIZE));
+      const totalChunks = Math.max(1, Math.ceil(uploadBlob.size / CHUNK_SIZE));
       const uploadId = `${Date.now()}`;
-      type SaveVideoResponse = {
-        ok?: boolean;
-        downloadUrl?: string;
-        relativePath?: string;
-        sizeBytes?: number;
-        error?: string;
-      };
       let saveData: SaveVideoResponse | null = null;
-      let serverSaveFailedReason = '';
 
       for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+        if (abortController.signal.aborted) {
+          throw new DOMException('Render cancelled', 'AbortError');
+        }
         const start = chunkIndex * CHUNK_SIZE;
-        const end = Math.min(blob.size, start + CHUNK_SIZE);
-        const chunkBlob = blob.slice(start, end, mimeType);
-
-        setExportStageLabel(
-          chunkIndex < totalChunks - 1
-            ? `Uploading video chunk ${chunkIndex + 1} of ${totalChunks}...`
-            : `Transcoding & saving out/repo-research/${project.meta.topicName}/video.mp4...`
+        const end = Math.min(uploadBlob.size, start + CHUNK_SIZE);
+        const chunkBlob = uploadBlob.slice(
+          start,
+          end,
+          format === 'mp4' ? 'video/mp4' : 'video/webm'
         );
 
+        const pct = 96 + Math.round(((chunkIndex + 1) / totalChunks) * 3);
+        const stageText =
+          chunkIndex < totalChunks - 1
+            ? `Saving video chunk ${chunkIndex + 1} of ${totalChunks} to out/...`
+            : `Finalizing out/repo-research/${activeProject.meta.topicName}/video.mp4...`;
+        setExportStageLabel(stageText);
+        setExportModal({
+          status: 'rendering',
+          currentFrame: totalFrames,
+          totalFrames,
+          percent: Math.min(99, pct),
+          stageText,
+        });
+
         const formData = new FormData();
-        formData.append('topicName', project.meta.topicName);
+        formData.append('topicName', activeProject.meta.topicName);
         formData.append('chunkIndex', String(chunkIndex));
         formData.append('totalChunks', String(totalChunks));
         formData.append('uploadId', uploadId);
-        formData.append('video', chunkBlob, `${project.meta.topicName}.webm`);
+        formData.append('format', format);
+        formData.append(
+          'video',
+          chunkBlob,
+          `${activeProject.meta.topicName}.${format}`
+        );
 
         const saveRes = await fetch('/api/out/save-video', {
           method: 'POST',
           body: formData,
+          signal: abortController.signal,
         });
         const rawText = await saveRes.text();
-        let parsed: SaveVideoResponse | null = null;
         try {
-          parsed = JSON.parse(rawText) as SaveVideoResponse;
+          const parsed = JSON.parse(rawText) as SaveVideoResponse;
+          if (!saveRes.ok) {
+            return { ok: false, error: parsed?.error || `HTTP ${saveRes.status}` };
+          }
+          saveData = parsed;
         } catch {
-          serverSaveFailedReason = `Server returned HTTP ${saveRes.status}`;
-          break;
+          return { ok: false, error: `HTTP ${saveRes.status}` };
+        }
+      }
+      return saveData;
+    };
+
+    try {
+      let mp4Blob: Blob | null = null;
+      let codecLabel = 'WebCodecs MP4 (avc1.4d002a)';
+
+      try {
+        const result = await exportVideoWithWebCodecs({
+          project: activeProject,
+          timeline: activeTimeline,
+          audioBuffers: audioBuffersRef.current,
+          channelName,
+          media: mediaRef.current,
+          signal: abortController.signal,
+          onProgress: (info) => {
+            setExportProgress(info.percent / 100);
+            setExportStageLabel(info.stageText);
+            setExportModal({
+              status: 'rendering',
+              currentFrame: info.currentFrame,
+              totalFrames: info.totalFrames,
+              percent: info.percent,
+              stageText: info.stageText,
+            });
+          },
+        });
+        mp4Blob = result.blob;
+        codecLabel = result.codecLabel;
+      } catch (wcErr) {
+        if (wcErr instanceof DOMException && wcErr.name === 'AbortError') {
+          throw wcErr;
+        }
+        const wcMsg = wcErr instanceof Error ? wcErr.message : '';
+        if (wcMsg !== 'WEBCODECS_UNSUPPORTED') {
+          console.warn('[export] WebCodecs fallback to HD MediaRecorder+FFmpeg:', wcMsg);
         }
 
-        if (!saveRes.ok) {
-          serverSaveFailedReason = parsed?.error || `Server returned HTTP ${saveRes.status}`;
-          break;
+        if (typeof MediaRecorder === 'undefined') {
+          throw new Error('Video export requires WebCodecs or MediaRecorder in this browser.');
         }
-        saveData = parsed;
+
+        // Fallback: HD 8 Mbps WebM capture + server FFmpeg CRF 18 libx264 MP4 encode
+        const offscreen = document.createElement('canvas');
+        offscreen.width = VIDEO_WIDTH;
+        offscreen.height = VIDEO_HEIGHT;
+        const ctx = offscreen.getContext('2d');
+        if (!ctx) throw new Error('Could not initialize 2D export context');
+        renderVideoFrame(ctx, activeProject, activeTimeline, 0, channelName, mediaRef.current);
+
+        const audioCtx = await ensureAudioContextReady();
+        const dest = audioCtx.createMediaStreamDestination();
+        const canvasStream = offscreen.captureStream(FPS);
+        const combinedStream = new MediaStream([
+          ...canvasStream.getVideoTracks(),
+          ...dest.stream.getAudioTracks(),
+        ]);
+        const mimeType =
+          ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].find((m) =>
+            MediaRecorder.isTypeSupported(m)
+          ) || 'video/webm';
+
+        const recorder = new MediaRecorder(combinedStream, {
+          mimeType,
+          videoBitsPerSecond: 8_000_000,
+        });
+        const chunks: Blob[] = [];
+        recorder.ondataavailable = (ev) => {
+          if (ev.data.size > 0) chunks.push(ev.data);
+        };
+        const recordingDone = new Promise<Blob>((resolve) => {
+          recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
+        });
+        await new Promise<void>((resolve) => {
+          recorder.onstart = () => resolve();
+          recorder.start(250);
+        });
+
+        const totalExportSec = activeTimeline.totalFrames / FPS;
+        const startAudioTime = audioCtx.currentTime + 0.14;
+        for (const st of activeTimeline.scenes) {
+          const buffer = audioBuffersRef.current[st.index];
+          if (!buffer) continue;
+          const src = audioCtx.createBufferSource();
+          src.buffer = buffer;
+          src.connect(dest);
+          src.start(startAudioTime + (st.startFrame + st.voiceOffsetFrames) / FPS);
+        }
+        for (const cue of activeTimeline.sfxCues) {
+          scheduleSfxAtTime(
+            audioCtx,
+            dest,
+            cue.sound,
+            startAudioTime + cue.frame / FPS,
+            cue.gain
+          );
+        }
+
+        await new Promise<void>((resolve, reject) => {
+          const step = () => {
+            if (abortController.signal.aborted) {
+              recorder.stop();
+              reject(new DOMException('Render cancelled', 'AbortError'));
+              return;
+            }
+            const elapsedSec = Math.max(0, audioCtx.currentTime - startAudioTime);
+            const frame = Math.min(totalFrames - 1, Math.floor(elapsedSec * FPS));
+            renderVideoFrame(ctx, activeProject, activeTimeline, frame, channelName, mediaRef.current);
+            const pct = Math.min(95, Math.max(1, Math.round(((frame + 1) / totalFrames) * 95)));
+            const stageText = `Rendering frame ${frame + 1} of ${totalFrames} (${VIDEO_WIDTH}×${VIDEO_HEIGHT})...`;
+            setExportProgress(pct / 100);
+            setExportModal({
+              status: 'rendering',
+              currentFrame: frame + 1,
+              totalFrames,
+              percent: pct,
+              stageText,
+            });
+            if (elapsedSec >= totalExportSec) {
+              resolve();
+              return;
+            }
+            requestAnimationFrame(step);
+          };
+          requestAnimationFrame(step);
+        });
+
+        recorder.stop();
+        const webmBlob = await recordingDone;
+        codecLabel = 'FFmpeg H.264 MP4 (CRF 18)';
+        const transcodeData = await uploadChunksToServer(webmBlob, 'webm');
+        if (transcodeData?.ok && transcodeData.downloadUrl) {
+          const mp4Res = await fetch(transcodeData.downloadUrl, {
+            signal: abortController.signal,
+          });
+          if (mp4Res.ok) {
+            mp4Blob = await mp4Res.blob();
+          }
+          await refreshOutFiles(activeProject.meta.topicName);
+          const previewUrl = mp4Blob ? URL.createObjectURL(mp4Blob) : transcodeData.downloadUrl;
+          if (mp4Blob) exportObjectUrlRef.current = previewUrl;
+          setExportModal({
+            status: 'complete',
+            videoUrl: previewUrl,
+            downloadUrl: transcodeData.downloadUrl,
+            fileName: `${activeProject.meta.topicName}-1080x1920.mp4`,
+            codecLabel,
+            sizeBytes: transcodeData.sizeBytes ?? mp4Blob?.size ?? webmBlob.size,
+            savedOutPath: transcodeData.relativePath ?? null,
+          });
+          setExportMessage(
+            `Saved ${transcodeData.relativePath} (${((transcodeData.sizeBytes ?? 0) / (1024 * 1024)).toFixed(1)} MB)`
+          );
+          return;
+        }
+        throw new Error(transcodeData?.error || 'Server FFmpeg MP4 transcode failed.');
       }
 
-      if (saveData?.ok && saveData.downloadUrl) {
-        const a = document.createElement('a');
-        a.href = saveData.downloadUrl;
-        a.download = `${project.meta.topicName}-video.mp4`;
-        a.click();
-        await refreshOutFiles(project.meta.topicName);
+      // Save high-def WebCodecs MP4 into out/repo-research/<TopicName>/video.mp4
+      const saveData = await uploadChunksToServer(mp4Blob, 'mp4').catch(() => null);
+      if (saveData?.ok) {
+        await refreshOutFiles(activeProject.meta.topicName);
+      }
+
+      const objectUrl = URL.createObjectURL(mp4Blob);
+      exportObjectUrlRef.current = objectUrl;
+
+      setExportProgress(1);
+      setExportModal({
+        status: 'complete',
+        videoUrl: objectUrl,
+        downloadUrl: objectUrl,
+        fileName: `${activeProject.meta.topicName}-1080x1920.mp4`,
+        codecLabel,
+        sizeBytes: mp4Blob.size,
+        savedOutPath: saveData?.ok ? (saveData.relativePath ?? null) : null,
+      });
+
+      if (saveData?.ok) {
         setExportMessage(
-          `Saved ${saveData.relativePath} (${((saveData.sizeBytes ?? 0) / (1024 * 1024)).toFixed(1)} MB)`
-        );
-      } else {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${project.meta.topicName}-1080x1920.webm`;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
-        setExportMessage(
-          `Downloaded ${project.meta.topicName}-1080x1920.webm (${serverSaveFailedReason || 'server MP4 save skipped'})`
+          `Rendered & saved ${saveData.relativePath} (${(mp4Blob.size / (1024 * 1024)).toFixed(1)} MB)`
         );
       }
     } catch (err) {
-      setRepoError(err instanceof Error ? err.message : 'Video export failed');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setExportModal({ status: 'closed' });
+      } else {
+        setExportModal({ status: 'closed' });
+        setRepoError(err instanceof Error ? err.message : 'Video export failed');
+      }
     } finally {
+      exportAbortRef.current = null;
       setIsExporting(false);
       setExportProgress(0);
       setExportStageLabel('');
@@ -1457,6 +1572,12 @@ export function StudioWorkspace() {
           />
         </aside>
       </main>
+
+      <ExportVideoModal
+        state={exportModal}
+        onCancelRender={handleCancelRender}
+        onCloseComplete={handleCloseExportModal}
+      />
     </div>
   );
 }
