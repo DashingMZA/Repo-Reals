@@ -12,15 +12,19 @@ import {
   GitFork,
   Loader2,
   Mic,
+  Music,
   Palette,
   Play,
   RefreshCw,
   RotateCcw,
   Search,
   SlidersHorizontal,
+  Square,
   Star,
   Terminal,
+  Upload,
   Volume2,
+  X,
 } from 'lucide-react';
 import { FPS, SENDCMS_PROJECT } from '@/lib/sendcms-preset';
 import { RepoVideoProject, VoiceName } from '@/lib/video-types';
@@ -34,6 +38,12 @@ import {
 } from '@/lib/video-renderer';
 import { VIDEO_THEME_LIST, VideoThemeId } from '@/lib/video-themes';
 import { decodeWavBase64, scheduleSfxAtTime } from '@/lib/audio-engine';
+import {
+  BUILTIN_MUSIC_TRACKS,
+  MusicTrackId,
+  applyMusicDuckingEnvelope,
+  getBuiltinMusicBuffer,
+} from '@/lib/music-engine';
 import { exportVideoWithWebCodecs } from '@/lib/mp4-exporter';
 import { ExportModalState, ExportVideoModal } from './ExportVideoModal';
 import { VideoPreviewStage } from './VideoPreviewStage';
@@ -59,6 +69,24 @@ export function StudioWorkspace() {
   const [voiceName, setVoiceName] = useState<VoiceName>('Kore');
   const [pitchSemitones, setPitchSemitones] = useState<number>(0);
   const [themeId, setThemeId] = useState<VideoThemeId>('teal');
+
+  // Background music & volume balance state
+  const [musicTrackId, setMusicTrackId] = useState<MusicTrackId>('none');
+  const [customMusicMeta, setCustomMusicMeta] = useState<{
+    name: string;
+    durationSec: number;
+  } | null>(null);
+  const [isLoadingMusic, setIsLoadingMusic] = useState(false);
+  const [isAuditioningMusic, setIsAuditioningMusic] = useState(false);
+  const [voiceVolume, setVoiceVolume] = useState<number>(1);
+  const [musicVolume, setMusicVolume] = useState<number>(0.22);
+  const [duckMusic, setDuckMusic] = useState<boolean>(true);
+  const musicBufferRef = useRef<AudioBuffer | null>(null);
+  const customMusicBufferRef = useRef<AudioBuffer | null>(null);
+  const musicFileInputRef = useRef<HTMLInputElement | null>(null);
+  const auditionNodesRef = useRef<{ src: AudioBufferSourceNode; gain: GainNode } | null>(null);
+  const voiceGainNodeRef = useRef<GainNode | null>(null);
+  const musicGainNodeRef = useRef<GainNode | null>(null);
 
   // Audio cache per scene index
   const [sceneAudioBase64, setSceneAudioBase64] = useState<Record<number, string>>({});
@@ -237,7 +265,36 @@ export function StudioWorkspace() {
     return ctx;
   }, [ensureAudioContext]);
 
+  const stopMusicAudition = useCallback(() => {
+    const active = auditionNodesRef.current;
+    if (active) {
+      try {
+        active.src.stop();
+        active.src.disconnect();
+        active.gain.disconnect();
+      } catch {
+        // already stopped
+      }
+      auditionNodesRef.current = null;
+    }
+    setIsAuditioningMusic(false);
+  }, []);
+
+  const resolveMusicBuffer = useCallback(
+    async (targetId: MusicTrackId = musicTrackId): Promise<AudioBuffer | null> => {
+      if (targetId === 'none') return null;
+      if (targetId === 'custom') return customMusicBufferRef.current;
+      const buf = await getBuiltinMusicBuffer(targetId);
+      musicBufferRef.current = buf;
+      return buf;
+    },
+    [musicTrackId]
+  );
+
   const stopActiveAudio = useCallback(() => {
+    stopMusicAudition();
+    voiceGainNodeRef.current = null;
+    musicGainNodeRef.current = null;
     for (const node of activeNodesRef.current) {
       try {
         if ('stop' in node && typeof (node as AudioScheduledSourceNode).stop === 'function') {
@@ -249,7 +306,34 @@ export function StudioWorkspace() {
       }
     }
     activeNodesRef.current = [];
-  }, []);
+  }, [stopMusicAudition]);
+
+  useEffect(() => {
+    const ctx = audioCtxRef.current;
+    if (!ctx) return;
+    if (voiceGainNodeRef.current) {
+      voiceGainNodeRef.current.gain.setTargetAtTime(
+        Math.max(0, Math.min(1.5, voiceVolume)),
+        ctx.currentTime,
+        0.04
+      );
+    }
+    if (musicGainNodeRef.current) {
+      const targetMusic = duckMusic ? musicVolume * 0.72 : musicVolume;
+      musicGainNodeRef.current.gain.setTargetAtTime(
+        Math.max(0.0001, Math.min(1, targetMusic)),
+        ctx.currentTime,
+        0.05
+      );
+    }
+    if (auditionNodesRef.current) {
+      auditionNodesRef.current.gain.gain.setTargetAtTime(
+        Math.max(0.0001, Math.min(1, musicVolume)),
+        ctx.currentTime,
+        0.04
+      );
+    }
+  }, [voiceVolume, musicVolume, duckMusic]);
 
   const synthesizeScenes = useCallback(
     async (
@@ -430,6 +514,7 @@ export function StudioWorkspace() {
         return;
       }
 
+      const activeMusicBuf = await resolveMusicBuffer().catch(() => null);
       const ctx = await ensureAudioContextReady();
       const now = ctx.currentTime + 0.05;
       playAudioCtxAnchorRef.current = { audioStartSec: now, startFrame };
@@ -438,6 +523,12 @@ export function StudioWorkspace() {
       masterGain.gain.setValueAtTime(1, now);
       masterGain.connect(ctx.destination);
       activeNodesRef.current.push(masterGain);
+
+      const voiceGain = ctx.createGain();
+      voiceGain.gain.setValueAtTime(Math.max(0, Math.min(1.5, voiceVolume)), now);
+      voiceGain.connect(masterGain);
+      voiceGainNodeRef.current = voiceGain;
+      activeNodesRef.current.push(voiceGain);
 
       const pitchRate = getPitchRate(pitchSemitones);
 
@@ -457,10 +548,35 @@ export function StudioWorkspace() {
           if (pitchSemitones !== 0) {
             src.detune.value = pitchSemitones * 100;
           }
-          src.connect(masterGain);
+          src.connect(voiceGain);
           src.start(now + delaySec, offsetSec);
           activeNodesRef.current.push(src);
         }
+      }
+
+      // Schedule looped background music with optional speech ducking
+      if (activeMusicBuf && musicVolume > 0.001) {
+        const musicSrc = ctx.createBufferSource();
+        musicSrc.buffer = activeMusicBuf;
+        musicSrc.loop = true;
+
+        const musicGain = ctx.createGain();
+        applyMusicDuckingEnvelope(
+          musicGain.gain,
+          musicVolume,
+          duckMusic,
+          activeTimeline,
+          audioBuffersRef.current,
+          now,
+          startFrame
+        );
+
+        musicSrc.connect(musicGain);
+        musicGain.connect(masterGain);
+        const musicOffsetSec = (startFrame / FPS) % Math.max(0.1, activeMusicBuf.duration);
+        musicSrc.start(now, musicOffsetSec);
+        musicGainNodeRef.current = musicGain;
+        activeNodesRef.current.push(musicSrc, musicGain);
       }
 
       // Schedule SFX cues
@@ -470,7 +586,17 @@ export function StudioWorkspace() {
         scheduleSfxAtTime(ctx, masterGain, cue.sound, now + delaySec, cue.gain);
       }
     },
-    [ensureAudioContextReady, isMuted, pitchSemitones, stopActiveAudio, timeline]
+    [
+      duckMusic,
+      ensureAudioContextReady,
+      isMuted,
+      musicVolume,
+      pitchSemitones,
+      resolveMusicBuffer,
+      stopActiveAudio,
+      timeline,
+      voiceVolume,
+    ]
   );
 
   useEffect(() => {
@@ -566,38 +692,7 @@ export function StudioWorkspace() {
       playAudioCtxAnchorRef.current = null;
       stopActiveAudio();
     } else if (isPlaying) {
-      void ensureAudioContextReady().then((ctx) => {
-        const now = ctx.currentTime + 0.05;
-        playAudioCtxAnchorRef.current = { audioStartSec: now, startFrame: currentFrame };
-        const masterGain = ctx.createGain();
-        masterGain.gain.setValueAtTime(1, now);
-        masterGain.connect(ctx.destination);
-        activeNodesRef.current.push(masterGain);
-
-        const pitchRate = getPitchRate(pitchSemitones);
-        for (const st of timeline.scenes) {
-          const buffer = audioBuffersRef.current[st.index];
-          if (!buffer) continue;
-          const voiceStartFrame = st.startFrame + st.voiceOffsetFrames;
-          const voiceEndFrame = voiceStartFrame + st.speechFrames;
-          if (voiceEndFrame <= currentFrame) continue;
-          const offsetSec = Math.max(0, (currentFrame - voiceStartFrame) / FPS) * pitchRate;
-          const delaySec = Math.max(0, (voiceStartFrame - currentFrame) / FPS);
-          if (offsetSec < buffer.duration) {
-            const src = ctx.createBufferSource();
-            src.buffer = buffer;
-            if (pitchSemitones !== 0) {
-              src.detune.value = pitchSemitones * 100;
-            }
-            src.connect(masterGain);
-            src.start(now + delaySec, offsetSec);
-            activeNodesRef.current.push(src);
-          }
-        }
-        for (const cue of timeline.sfxCues) {
-          if (cue.frame < currentFrame) continue;
-          scheduleSfxAtTime(ctx, masterGain, cue.sound, now + (cue.frame - currentFrame) / FPS, cue.gain);
-        }
+      void schedulePlaybackFromFrame(currentFrame).then(() => {
         setPlaybackEpoch((e) => e + 1);
       });
     }
@@ -623,6 +718,106 @@ export function StudioWorkspace() {
     setPitchSemitones(clamped);
     const nextTimeline = computeTimeline(project, sceneAudioDurations, clamped);
     setCurrentFrame((prev) => Math.min(prev, Math.max(0, nextTimeline.totalFrames - 1)));
+  };
+
+  const handleSelectMusicTrack = async (nextId: MusicTrackId) => {
+    stopMusicAudition();
+    setTtsError(null);
+    setMusicTrackId(nextId);
+
+    if (nextId !== 'none' && nextId !== 'custom') {
+      setIsLoadingMusic(true);
+      try {
+        await getBuiltinMusicBuffer(nextId);
+      } catch (err) {
+        setTtsError(err instanceof Error ? err.message : 'Failed to prepare music track');
+      } finally {
+        setIsLoadingMusic(false);
+      }
+    }
+
+    if (isPlaying) {
+      await schedulePlaybackFromFrame(currentFrame);
+      setPlaybackEpoch((e) => e + 1);
+    }
+  };
+
+  const handleUploadMusicFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    stopMusicAudition();
+    setIsLoadingMusic(true);
+    setTtsError(null);
+    try {
+      const ctx = ensureAudioContext();
+      const arrBuf = await file.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(arrBuf.slice(0));
+      customMusicBufferRef.current = decoded;
+      setCustomMusicMeta({
+        name: file.name,
+        durationSec: decoded.duration,
+      });
+      setMusicTrackId('custom');
+      if (isPlaying) {
+        await schedulePlaybackFromFrame(currentFrame);
+        setPlaybackEpoch((e) => e + 1);
+      }
+    } catch {
+      setTtsError('Could not decode audio file. Please upload a valid MP3, WAV, OGG, or M4A track.');
+    } finally {
+      setIsLoadingMusic(false);
+    }
+  };
+
+  const handleRemoveCustomMusic = () => {
+    stopMusicAudition();
+    customMusicBufferRef.current = null;
+    setCustomMusicMeta(null);
+    if (musicTrackId === 'custom') {
+      setMusicTrackId('none');
+      if (isPlaying) {
+        void schedulePlaybackFromFrame(currentFrame).then(() => {
+          setPlaybackEpoch((e) => e + 1);
+        });
+      }
+    }
+  };
+
+  const handleToggleAuditionMusic = async () => {
+    if (isAuditioningMusic) {
+      stopMusicAudition();
+      return;
+    }
+    if (musicTrackId === 'none') return;
+    if (isPlaying) {
+      setIsPlaying(false);
+      playAudioCtxAnchorRef.current = null;
+      stopActiveAudio();
+    }
+
+    setIsLoadingMusic(true);
+    try {
+      const buf = await resolveMusicBuffer();
+      if (!buf) return;
+      const ctx = await ensureAudioContextReady();
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(Math.max(0.05, musicVolume), ctx.currentTime);
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      src.start(ctx.currentTime + 0.02);
+      auditionNodesRef.current = { src, gain };
+      setIsAuditioningMusic(true);
+    } catch {
+      setTtsError('Could not play background music preview.');
+    } finally {
+      setIsLoadingMusic(false);
+    }
   };
 
   const handleUpdateSceneField = (
@@ -830,6 +1025,7 @@ export function StudioWorkspace() {
     };
 
     try {
+      const activeMusicBuf = await resolveMusicBuffer().catch(() => null);
       let mp4Blob: Blob | null = null;
       let codecLabel = 'WebCodecs MP4 (avc1.4d002a)';
 
@@ -842,6 +1038,10 @@ export function StudioWorkspace() {
           media: mediaRef.current,
           themeId,
           pitchSemitones,
+          voiceVolume,
+          musicBuffer: activeMusicBuf,
+          musicVolume,
+          duckMusic,
           signal: abortController.signal,
           onProgress: (info) => {
             setExportProgress(info.percent / 100);
@@ -917,6 +1117,13 @@ export function StudioWorkspace() {
 
         const totalExportSec = activeTimeline.totalFrames / FPS;
         const startAudioTime = audioCtx.currentTime + 0.14;
+        const fallbackVoiceGain = audioCtx.createGain();
+        fallbackVoiceGain.gain.setValueAtTime(
+          Math.max(0, Math.min(1.5, voiceVolume)),
+          startAudioTime
+        );
+        fallbackVoiceGain.connect(dest);
+
         for (const st of activeTimeline.scenes) {
           const buffer = audioBuffersRef.current[st.index];
           if (!buffer) continue;
@@ -925,8 +1132,28 @@ export function StudioWorkspace() {
           if (pitchSemitones !== 0) {
             src.detune.value = pitchSemitones * 100;
           }
-          src.connect(dest);
+          src.connect(fallbackVoiceGain);
           src.start(startAudioTime + (st.startFrame + st.voiceOffsetFrames) / FPS);
+        }
+
+        if (activeMusicBuf && musicVolume > 0.001) {
+          const musicSrc = audioCtx.createBufferSource();
+          musicSrc.buffer = activeMusicBuf;
+          musicSrc.loop = true;
+          const fallbackMusicGain = audioCtx.createGain();
+          applyMusicDuckingEnvelope(
+            fallbackMusicGain.gain,
+            musicVolume,
+            duckMusic,
+            activeTimeline,
+            audioBuffersRef.current,
+            startAudioTime,
+            0
+          );
+          musicSrc.connect(fallbackMusicGain);
+          fallbackMusicGain.connect(dest);
+          musicSrc.start(startAudioTime);
+          musicSrc.stop(startAudioTime + totalExportSec + 0.05);
         }
         for (const cue of activeTimeline.sfxCues) {
           scheduleSfxAtTime(
@@ -1404,6 +1631,213 @@ export function StudioWorkspace() {
                           </button>
                         );
                       })}
+                    </div>
+                  </div>
+
+                  {/* Background Music & Volume Balance */}
+                  <div className="flex flex-col gap-3 pt-2 border-t border-slate-800/80">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400">
+                        <Music className="w-3.5 h-3.5 text-teal-400" />
+                        <span>Background Music</span>
+                      </span>
+
+                      <div className="flex items-center gap-2">
+                        {musicTrackId !== 'none' && (
+                          <button
+                            type="button"
+                            onClick={handleToggleAuditionMusic}
+                            disabled={isLoadingMusic}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-700 bg-[#0B0F17] text-[11px] font-medium text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            {isAuditioningMusic ? (
+                              <>
+                                <Square className="w-3 h-3 text-rose-400" />
+                                <span>Stop Track</span>
+                              </>
+                            ) : (
+                              <>
+                                <Volume2 className="w-3 h-3 text-teal-400" />
+                                <span>Preview Music</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+
+                        <input
+                          ref={musicFileInputRef}
+                          type="file"
+                          accept="audio/*,.mp3,.wav,.ogg,.m4a,.aac,.flac"
+                          onChange={handleUploadMusicFile}
+                          className="hidden"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => musicFileInputRef.current?.click()}
+                          disabled={isLoadingMusic || isExporting}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-100 transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          {isLoadingMusic ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Upload className="w-3 h-3 text-teal-400" />
+                          )}
+                          <span>{customMusicMeta ? 'Change File' : 'Upload Audio'}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleSelectMusicTrack('none')}
+                        aria-pressed={musicTrackId === 'none'}
+                        className={`px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                          musicTrackId === 'none'
+                            ? 'bg-slate-800 border-teal-400 text-white'
+                            : 'bg-[#0B0F17] border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold truncate">No Music</div>
+                        <div className="text-[11px] text-slate-400 truncate">Voice + SFX only</div>
+                      </button>
+
+                      {BUILTIN_MUSIC_TRACKS.map((track) => {
+                        const isSelected = musicTrackId === track.id;
+                        return (
+                          <button
+                            key={track.id}
+                            type="button"
+                            onClick={() => void handleSelectMusicTrack(track.id)}
+                            aria-pressed={isSelected}
+                            className={`px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'bg-slate-800 border-teal-400 text-white'
+                                : 'bg-[#0B0F17] border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+                            }`}
+                          >
+                            <div className="text-xs font-semibold truncate">{track.title}</div>
+                            <div className="text-[11px] text-slate-400 truncate">{track.vibe}</div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {customMusicMeta && (
+                      <div
+                        className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs transition-colors ${
+                          musicTrackId === 'custom'
+                            ? 'bg-slate-800 border-teal-400 text-white'
+                            : 'bg-[#0B0F17] border-slate-800 text-slate-300'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void handleSelectMusicTrack('custom')}
+                          className="flex-1 min-w-0 text-left flex items-center gap-2 cursor-pointer"
+                        >
+                          <Music className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+                          <span className="font-semibold truncate">{customMusicMeta.name}</span>
+                          <span className="font-mono text-[11px] text-slate-400 shrink-0">
+                            {customMusicMeta.durationSec.toFixed(1)}s loop
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleRemoveCustomMusic}
+                          title="Remove uploaded track"
+                          aria-label="Remove uploaded track"
+                          className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-700 transition-colors cursor-pointer shrink-0"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Voiceover & Background Music Volume Balance */}
+                    <div className="bg-[#0B0F17] border border-slate-800 rounded-lg p-3 flex flex-col gap-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-slate-300">
+                          Voice &amp; Music Volume Balance
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {[
+                            { label: 'Voice Focus', voice: 1, music: 0.15 },
+                            { label: 'Balanced', voice: 1, music: 0.3 },
+                            { label: 'Music Up', voice: 0.85, music: 0.55 },
+                          ].map((preset) => (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              onClick={() => {
+                                setVoiceVolume(preset.voice);
+                                setMusicVolume(preset.music);
+                              }}
+                              className="px-2 py-0.5 rounded bg-slate-800/90 hover:bg-slate-700 text-[11px] font-medium text-slate-300 hover:text-white transition-colors cursor-pointer"
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between text-xs">
+                            <label htmlFor="voice-volume-slider" className="text-slate-400">
+                              Voiceover Level
+                            </label>
+                            <span className="font-mono tabular-nums text-teal-300">
+                              {Math.round(voiceVolume * 100)}%
+                            </span>
+                          </div>
+                          <input
+                            id="voice-volume-slider"
+                            type="range"
+                            min={0}
+                            max={150}
+                            step={5}
+                            value={Math.round(voiceVolume * 100)}
+                            onChange={(e) => setVoiceVolume(Number(e.target.value) / 100)}
+                            className="w-full accent-teal-400 cursor-pointer h-1.5 bg-slate-800 rounded-lg"
+                          />
+                        </div>
+
+                        <div className="flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between text-xs">
+                            <label htmlFor="music-volume-slider" className="text-slate-400">
+                              Music Level
+                            </label>
+                            <span
+                              className={`font-mono tabular-nums ${
+                                musicTrackId === 'none' ? 'text-slate-500' : 'text-teal-300'
+                              }`}
+                            >
+                              {Math.round(musicVolume * 100)}%
+                            </span>
+                          </div>
+                          <input
+                            id="music-volume-slider"
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={2}
+                            value={Math.round(musicVolume * 100)}
+                            onChange={(e) => setMusicVolume(Number(e.target.value) / 100)}
+                            className="w-full accent-teal-400 cursor-pointer h-1.5 bg-slate-800 rounded-lg"
+                          />
+                        </div>
+                      </div>
+
+                      <label className="inline-flex items-center gap-2 text-xs text-slate-400 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={duckMusic}
+                          onChange={(e) => setDuckMusic(e.target.checked)}
+                          className="rounded border-slate-700 bg-slate-900 accent-teal-400 cursor-pointer"
+                        />
+                        <span>Auto-duck music volume while AI voiceover speaks</span>
+                      </label>
                     </div>
                   </div>
 

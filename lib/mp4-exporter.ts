@@ -9,6 +9,7 @@ import {
   renderVideoFrame,
 } from './video-renderer';
 import { scheduleSfxAtTime } from './audio-engine';
+import { applyMusicDuckingEnvelope } from './music-engine';
 import { VideoThemeId } from './video-themes';
 
 export interface ExportProgressInfo {
@@ -65,6 +66,10 @@ async function renderMixedOfflineAudio(
   timeline: TimelinePlan,
   audioBuffers: Record<number, AudioBuffer>,
   pitchSemitones = 0,
+  voiceVolume = 1,
+  musicBuffer: AudioBuffer | null = null,
+  musicVolume = 0.22,
+  duckMusic = true,
   sampleRate = 48000
 ): Promise<AudioBuffer> {
   const durationSec = Math.max(0.5, timeline.totalFrames / FPS);
@@ -75,6 +80,10 @@ async function renderMixedOfflineAudio(
   masterGain.gain.setValueAtTime(1, 0);
   masterGain.connect(offlineCtx.destination);
 
+  const voiceGain = offlineCtx.createGain();
+  voiceGain.gain.setValueAtTime(Math.max(0, Math.min(1.5, voiceVolume)), 0);
+  voiceGain.connect(masterGain);
+
   for (const st of timeline.scenes) {
     const buffer = audioBuffers[st.index];
     if (!buffer) continue;
@@ -83,8 +92,30 @@ async function renderMixedOfflineAudio(
     if (pitchSemitones !== 0) {
       src.detune.value = pitchSemitones * 100;
     }
-    src.connect(masterGain);
+    src.connect(voiceGain);
     src.start((st.startFrame + st.voiceOffsetFrames) / FPS);
+  }
+
+  if (musicBuffer && musicVolume > 0.001) {
+    const musicSrc = offlineCtx.createBufferSource();
+    musicSrc.buffer = musicBuffer;
+    musicSrc.loop = true;
+
+    const musicGain = offlineCtx.createGain();
+    applyMusicDuckingEnvelope(
+      musicGain.gain,
+      musicVolume,
+      duckMusic,
+      timeline,
+      audioBuffers,
+      0,
+      0
+    );
+
+    musicSrc.connect(musicGain);
+    musicGain.connect(masterGain);
+    musicSrc.start(0);
+    musicSrc.stop(durationSec + 0.05);
   }
 
   for (const cue of timeline.sfxCues) {
@@ -102,6 +133,10 @@ export async function exportVideoWithWebCodecs(params: {
   media: LoadedMedia;
   themeId?: VideoThemeId;
   pitchSemitones?: number;
+  voiceVolume?: number;
+  musicBuffer?: AudioBuffer | null;
+  musicVolume?: number;
+  duckMusic?: boolean;
   signal: AbortSignal;
   onProgress: (info: ExportProgressInfo) => void;
 }): Promise<WebCodecsExportResult> {
@@ -113,6 +148,10 @@ export async function exportVideoWithWebCodecs(params: {
     media,
     themeId = 'teal',
     pitchSemitones = 0,
+    voiceVolume = 1,
+    musicBuffer = null,
+    musicVolume = 0.22,
+    duckMusic = true,
     signal,
     onProgress,
   } = params;
@@ -142,7 +181,16 @@ export async function exportVideoWithWebCodecs(params: {
     stageText: 'Mixing studio audio track (48kHz)...',
   });
 
-  const mixedAudio = await renderMixedOfflineAudio(timeline, audioBuffers, pitchSemitones, 48000);
+  const mixedAudio = await renderMixedOfflineAudio(
+    timeline,
+    audioBuffers,
+    pitchSemitones,
+    voiceVolume,
+    musicBuffer,
+    musicVolume,
+    duckMusic,
+    48000
+  );
   if (signal.aborted) {
     throw new DOMException('Render cancelled', 'AbortError');
   }
