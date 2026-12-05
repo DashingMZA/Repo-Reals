@@ -17,6 +17,7 @@ import { RepoVideoProject } from '@/lib/video-types';
 import {
   LoadedMedia,
   TimelinePlan,
+  TransitionEffectId,
   VIDEO_HEIGHT,
   VIDEO_WIDTH,
   renderVideoFrame,
@@ -38,6 +39,7 @@ interface VideoPreviewStageProps {
   channelName: string;
   themeId: VideoThemeId;
   pitchSemitones: number;
+  transitionEffect: TransitionEffectId;
   hasAllAudio: boolean;
   mediaVersion: number;
   onTogglePlay: () => void;
@@ -62,6 +64,7 @@ export function VideoPreviewStage({
   channelName,
   themeId,
   pitchSemitones,
+  transitionEffect,
   hasAllAudio,
   mediaVersion,
   onTogglePlay,
@@ -92,9 +95,20 @@ export function VideoPreviewStage({
       channelName,
       mediaRef.current,
       themeId,
-      pitchSemitones
+      pitchSemitones,
+      transitionEffect
     );
-  }, [project, timeline, currentFrame, channelName, mediaRef, mediaVersion, themeId, pitchSemitones]);
+  }, [
+    project,
+    timeline,
+    currentFrame,
+    channelName,
+    mediaRef,
+    mediaVersion,
+    themeId,
+    pitchSemitones,
+    transitionEffect,
+  ]);
 
   useEffect(() => {
     const onFullscreenChange = () => {

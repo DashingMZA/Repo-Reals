@@ -10,6 +10,7 @@ import {
   FileText,
   Film,
   GitFork,
+  Layers,
   Loader2,
   Mic,
   Music,
@@ -30,7 +31,9 @@ import { FPS, SENDCMS_PROJECT } from '@/lib/sendcms-preset';
 import { RepoVideoProject, VoiceName } from '@/lib/video-types';
 import {
   LoadedMedia,
+  TransitionEffectId,
   VIDEO_HEIGHT,
+  VIDEO_TRANSITIONS,
   VIDEO_WIDTH,
   computeTimeline,
   getPitchRate,
@@ -69,6 +72,7 @@ export function StudioWorkspace() {
   const [voiceName, setVoiceName] = useState<VoiceName>('Kore');
   const [pitchSemitones, setPitchSemitones] = useState<number>(0);
   const [themeId, setThemeId] = useState<VideoThemeId>('teal');
+  const [transitionEffect, setTransitionEffect] = useState<TransitionEffectId>('fade');
 
   // Background music & volume balance state
   const [musicTrackId, setMusicTrackId] = useState<MusicTrackId>('none');
@@ -1038,6 +1042,7 @@ export function StudioWorkspace() {
           media: mediaRef.current,
           themeId,
           pitchSemitones,
+          transitionEffect,
           voiceVolume,
           musicBuffer: activeMusicBuf,
           musicVolume,
@@ -1084,7 +1089,8 @@ export function StudioWorkspace() {
           channelName,
           mediaRef.current,
           themeId,
-          pitchSemitones
+          pitchSemitones,
+          transitionEffect
         );
 
         const audioCtx = await ensureAudioContextReady();
@@ -1182,7 +1188,8 @@ export function StudioWorkspace() {
               channelName,
               mediaRef.current,
               themeId,
-              pitchSemitones
+              pitchSemitones,
+              transitionEffect
             );
             const pct = Math.min(95, Math.max(1, Math.round(((frame + 1) / totalFrames) * 95)));
             const stageText = `Rendering frame ${frame + 1} of ${totalFrames} (${VIDEO_WIDTH}×${VIDEO_HEIGHT})...`;
@@ -1628,6 +1635,48 @@ export function StudioWorkspace() {
                             <span className="text-xs font-semibold truncate">
                               {themeOption.label}
                             </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Scene Transition Effect Menu */}
+                  <div className="flex flex-col gap-2 pt-2 border-t border-slate-800/80">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400">
+                        <Layers className="w-3.5 h-3.5 text-teal-400" />
+                        <span>Scene Transition</span>
+                      </span>
+                      <span className="text-[11px] font-mono text-slate-400">
+                        {VIDEO_TRANSITIONS.find((tr) => tr.id === transitionEffect)?.description}
+                      </span>
+                    </div>
+
+                    <div
+                      role="radiogroup"
+                      aria-label="Scene transition effect"
+                      className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+                    >
+                      {VIDEO_TRANSITIONS.map((tr) => {
+                        const isSelected = transitionEffect === tr.id;
+                        return (
+                          <button
+                            key={tr.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={isSelected}
+                            onClick={() => setTransitionEffect(tr.id)}
+                            className={`px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'bg-slate-800 border-teal-400 text-white'
+                                : 'bg-[#0B0F17] border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+                            }`}
+                          >
+                            <div className="text-xs font-semibold truncate">{tr.label}</div>
+                            <div className="text-[11px] text-slate-400 truncate">
+                              {tr.description}
+                            </div>
                           </button>
                         );
                       })}
@@ -2143,6 +2192,7 @@ export function StudioWorkspace() {
             channelName={channelName}
             themeId={themeId}
             pitchSemitones={pitchSemitones}
+            transitionEffect={transitionEffect}
             hasAllAudio={hasAllAudio}
             mediaVersion={mediaTick}
             onTogglePlay={handleTogglePlay}

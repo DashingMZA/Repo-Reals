@@ -6,7 +6,20 @@ import {
   VOICE_TAIL_FRAMES,
 } from './sendcms-preset';
 import { filterSfxCues, SfxCue } from './audio-engine';
-import { VideoThemeId, getVideoTheme } from './video-themes';
+import { VideoTheme, VideoThemeId, getVideoTheme } from './video-themes';
+
+export type TransitionEffectId = 'fade' | 'slide' | 'zoom' | 'dissolve';
+
+export const VIDEO_TRANSITIONS: Array<{
+  id: TransitionEffectId;
+  label: string;
+  description: string;
+}> = [
+  { id: 'fade', label: 'Fade', description: 'Clean opacity fade' },
+  { id: 'slide', label: 'Slide', description: 'Crisp horizontal push' },
+  { id: 'zoom', label: 'Zoom', description: 'Dynamic scale cut' },
+  { id: 'dissolve', label: 'Dissolve', description: 'Smooth cross-blend' },
+];
 
 export function getPitchRate(pitchSemitones = 0): number {
   return Math.pow(2, pitchSemitones / 12);
@@ -194,102 +207,34 @@ function drawWrappedText(
   return y + lines.length * lineHeight;
 }
 
-export function renderVideoFrame(
+function easeOutCubic(t: number): number {
+  const c = clamp(t, 0, 1);
+  return 1 - Math.pow(1 - c, 3);
+}
+
+function renderSceneShellContent(
   ctx: CanvasRenderingContext2D,
   project: RepoVideoProject,
-  timeline: TimelinePlan,
-  globalFrame: number,
-  channelName: string,
+  sceneTiming: SceneTiming,
+  localFrame: number,
   media: LoadedMedia,
-  themeId: VideoThemeId = 'teal',
-  pitchSemitones = 0
+  theme: VideoTheme,
+  pitchSemitones: number,
+  sceneAlpha: number,
+  translateX = 0,
+  scale = 1
 ): void {
-  const theme = getVideoTheme(themeId);
-  const safeFrame = clamp(globalFrame, 0, Math.max(0, timeline.totalFrames - 1));
-
-  // Find active scene
-  let sceneTiming = timeline.scenes[0];
-  for (const s of timeline.scenes) {
-    if (safeFrame >= s.startFrame && safeFrame < s.startFrame + s.durationFrames) {
-      sceneTiming = s;
-      break;
-    }
-    if (safeFrame >= s.startFrame) {
-      sceneTiming = s;
-    }
-  }
+  if (sceneAlpha <= 0.002) return;
 
   const scene = project.scenes[sceneTiming.index];
-  const localFrame = safeFrame - sceneTiming.startFrame;
-
-  // 1. Background & theme radial depth
-  ctx.save();
-  ctx.fillStyle = theme.bgColor;
-  ctx.fillRect(0, 0, VIDEO_WIDTH, VIDEO_HEIGHT);
-
-  const topGlow = ctx.createRadialGradient(540, 220, 40, 540, 220, 820);
-  topGlow.addColorStop(0, theme.topGlow[0]);
-  topGlow.addColorStop(0.55, theme.topGlow[1]);
-  topGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
-  ctx.fillStyle = topGlow;
-  ctx.fillRect(0, 0, VIDEO_WIDTH, VIDEO_HEIGHT);
-
-  const bottomGlow = ctx.createRadialGradient(540, 1620, 40, 540, 1620, 720);
-  bottomGlow.addColorStop(0, theme.bottomGlow);
-  bottomGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
-  ctx.fillStyle = bottomGlow;
-  ctx.fillRect(0, 0, VIDEO_WIDTH, VIDEO_HEIGHT);
-
-  // Subtle architectural grid lines (omitted on soft theme)
-  if (theme.gridColor) {
-    ctx.strokeStyle = theme.gridColor;
-    ctx.lineWidth = 1;
-    for (let gx = 88; gx <= VIDEO_WIDTH - 88; gx += 150) {
-      ctx.beginPath();
-      ctx.moveTo(gx, 0);
-      ctx.lineTo(gx, VIDEO_HEIGHT);
-      ctx.stroke();
-    }
-  }
-
-  // 2. BrandHeader at top: 150 (outside Scene transition)
-  ctx.font = '700 30px "Plus Jakarta Sans", sans-serif';
-  const badgeLabel = `⚡ ${channelName.toUpperCase()}`;
-  const badgeTextW = ctx.measureText(badgeLabel).width;
-  const badgeW = badgeTextW + 52;
-  const badgeH = 58;
-  const badgeX = (VIDEO_WIDTH - badgeW) / 2;
-  const badgeY = 128;
-
-  roundRectPath(ctx, badgeX, badgeY, badgeW, badgeH, 999);
-  ctx.fillStyle = theme.badgeBg;
-  ctx.fill();
-  ctx.strokeStyle = theme.badgeBorder;
-  ctx.lineWidth = 2;
-  ctx.stroke();
-
-  ctx.fillStyle = theme.badgeText;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(badgeLabel, VIDEO_WIDTH / 2, badgeY + badgeH / 2 + 1);
-
-  // 3. SceneShell opacity (fade in before voice starts; fade out only after voice + tail finishes)
-  const isLastScene = sceneTiming.index === project.scenes.length - 1;
-  const fadeOut = isLastScene
-    ? 1
-    : interpolate(
-        localFrame,
-        [sceneTiming.durationFrames - TRANSITION_FRAMES, sceneTiming.durationFrames],
-        [1, 0]
-      );
-  const fadeIn =
-    sceneTiming.index === 0
-      ? 1
-      : interpolate(localFrame, [0, TRANSITION_FRAMES], [0, 1]);
-  const sceneAlpha = clamp(Math.min(fadeIn, fadeOut));
 
   ctx.save();
   ctx.globalAlpha = sceneAlpha;
+  if (translateX !== 0 || scale !== 1) {
+    ctx.translate(VIDEO_WIDTH / 2 + translateX, VIDEO_HEIGHT / 2);
+    ctx.scale(scale, scale);
+    ctx.translate(-VIDEO_WIDTH / 2, -VIDEO_HEIGHT / 2);
+  }
 
   const contentLeft = 88;
   const contentWidth = VIDEO_WIDTH - 176; // 904px
@@ -769,7 +714,227 @@ export function renderVideoFrame(
     VIDEO_HEIGHT - 215
   );
 
-  ctx.restore(); // end SceneShell alpha
+  ctx.restore(); // end SceneShell transform & alpha
+}
+
+export function renderVideoFrame(
+  ctx: CanvasRenderingContext2D,
+  project: RepoVideoProject,
+  timeline: TimelinePlan,
+  globalFrame: number,
+  channelName: string,
+  media: LoadedMedia,
+  themeId: VideoThemeId = 'teal',
+  pitchSemitones = 0,
+  transitionEffect: TransitionEffectId = 'fade'
+): void {
+  const theme = getVideoTheme(themeId);
+  const safeFrame = clamp(globalFrame, 0, Math.max(0, timeline.totalFrames - 1));
+
+  // Find active scene
+  let sceneTiming = timeline.scenes[0];
+  for (const s of timeline.scenes) {
+    if (safeFrame >= s.startFrame && safeFrame < s.startFrame + s.durationFrames) {
+      sceneTiming = s;
+      break;
+    }
+    if (safeFrame >= s.startFrame) {
+      sceneTiming = s;
+    }
+  }
+
+  const localFrame = safeFrame - sceneTiming.startFrame;
+
+  // 1. Background & theme radial depth
+  ctx.save();
+  ctx.fillStyle = theme.bgColor;
+  ctx.fillRect(0, 0, VIDEO_WIDTH, VIDEO_HEIGHT);
+
+  const topGlow = ctx.createRadialGradient(540, 220, 40, 540, 220, 820);
+  topGlow.addColorStop(0, theme.topGlow[0]);
+  topGlow.addColorStop(0.55, theme.topGlow[1]);
+  topGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = topGlow;
+  ctx.fillRect(0, 0, VIDEO_WIDTH, VIDEO_HEIGHT);
+
+  const bottomGlow = ctx.createRadialGradient(540, 1620, 40, 540, 1620, 720);
+  bottomGlow.addColorStop(0, theme.bottomGlow);
+  bottomGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = bottomGlow;
+  ctx.fillRect(0, 0, VIDEO_WIDTH, VIDEO_HEIGHT);
+
+  // Subtle architectural grid lines (omitted on soft theme)
+  if (theme.gridColor) {
+    ctx.strokeStyle = theme.gridColor;
+    ctx.lineWidth = 1;
+    for (let gx = 88; gx <= VIDEO_WIDTH - 88; gx += 150) {
+      ctx.beginPath();
+      ctx.moveTo(gx, 0);
+      ctx.lineTo(gx, VIDEO_HEIGHT);
+      ctx.stroke();
+    }
+  }
+
+  // 2. BrandHeader at top: 150 (outside Scene transition)
+  ctx.font = '700 30px "Plus Jakarta Sans", sans-serif';
+  const badgeLabel = `⚡ ${channelName.toUpperCase()}`;
+  const badgeTextW = ctx.measureText(badgeLabel).width;
+  const badgeW = badgeTextW + 52;
+  const badgeH = 58;
+  const badgeX = (VIDEO_WIDTH - badgeW) / 2;
+  const badgeY = 128;
+
+  roundRectPath(ctx, badgeX, badgeY, badgeW, badgeH, 999);
+  ctx.fillStyle = theme.badgeBg;
+  ctx.fill();
+  ctx.strokeStyle = theme.badgeBorder;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.fillStyle = theme.badgeText;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(badgeLabel, VIDEO_WIDTH / 2, badgeY + badgeH / 2 + 1);
+
+  // 3. SceneShell Transition (aligned strictly outside spoken audio windows)
+  const isFirstScene = sceneTiming.index === 0;
+  const isLastScene = sceneTiming.index === project.scenes.length - 1;
+  const inRaw = isFirstScene ? 1 : clamp(localFrame / TRANSITION_FRAMES);
+  const outRaw = isLastScene
+    ? 1
+    : clamp((sceneTiming.durationFrames - localFrame) / TRANSITION_FRAMES);
+
+  if (transitionEffect === 'dissolve') {
+    const inExitWindow = !isLastScene && localFrame >= sceneTiming.durationFrames - TRANSITION_FRAMES;
+    const inEnterWindow = !isFirstScene && localFrame < TRANSITION_FRAMES;
+
+    if (inExitWindow) {
+      // Smooth cross-dissolve first half: outgoing 1 -> 0.5, incoming 0 -> 0.5
+      const u = ((localFrame - (sceneTiming.durationFrames - TRANSITION_FRAMES)) / TRANSITION_FRAMES) * 0.5;
+      const nextTiming = timeline.scenes[sceneTiming.index + 1];
+      renderSceneShellContent(
+        ctx,
+        project,
+        sceneTiming,
+        localFrame,
+        media,
+        theme,
+        pitchSemitones,
+        clamp(1 - u)
+      );
+      if (nextTiming) {
+        renderSceneShellContent(
+          ctx,
+          project,
+          nextTiming,
+          0,
+          media,
+          theme,
+          pitchSemitones,
+          clamp(u)
+        );
+      }
+    } else if (inEnterWindow) {
+      // Smooth cross-dissolve second half: outgoing 0.5 -> 0, incoming 0.5 -> 1
+      const u = 0.5 + (localFrame / TRANSITION_FRAMES) * 0.5;
+      const prevTiming = timeline.scenes[sceneTiming.index - 1];
+      if (prevTiming) {
+        renderSceneShellContent(
+          ctx,
+          project,
+          prevTiming,
+          prevTiming.durationFrames,
+          media,
+          theme,
+          pitchSemitones,
+          clamp(1 - u)
+        );
+      }
+      renderSceneShellContent(
+        ctx,
+        project,
+        sceneTiming,
+        localFrame,
+        media,
+        theme,
+        pitchSemitones,
+        clamp(u)
+      );
+    } else {
+      renderSceneShellContent(
+        ctx,
+        project,
+        sceneTiming,
+        localFrame,
+        media,
+        theme,
+        pitchSemitones,
+        1
+      );
+    }
+  } else if (transitionEffect === 'slide') {
+    const easedIn = easeOutCubic(inRaw);
+    const easedOut = easeOutCubic(1 - outRaw);
+    const translateX =
+      inRaw < 1
+        ? (1 - easedIn) * 420
+        : outRaw < 1
+          ? -easedOut * 420
+          : 0;
+    const alpha = clamp(
+      Math.min(
+        inRaw < 1 ? 0.12 + 0.88 * easedIn : 1,
+        outRaw < 1 ? 0.12 + 0.88 * (1 - easedOut) : 1
+      )
+    );
+    renderSceneShellContent(
+      ctx,
+      project,
+      sceneTiming,
+      localFrame,
+      media,
+      theme,
+      pitchSemitones,
+      alpha,
+      translateX,
+      1
+    );
+  } else if (transitionEffect === 'zoom') {
+    const easedIn = easeOutCubic(inRaw);
+    const easedOut = easeOutCubic(1 - outRaw);
+    const scale =
+      inRaw < 1
+        ? 0.86 + 0.14 * easedIn
+        : outRaw < 1
+          ? 1 + 0.14 * easedOut
+          : 1;
+    const alpha = clamp(Math.min(inRaw, outRaw));
+    renderSceneShellContent(
+      ctx,
+      project,
+      sceneTiming,
+      localFrame,
+      media,
+      theme,
+      pitchSemitones,
+      alpha,
+      0,
+      scale
+    );
+  } else {
+    // 'fade' (default)
+    const sceneAlpha = clamp(Math.min(inRaw, outRaw));
+    renderSceneShellContent(
+      ctx,
+      project,
+      sceneTiming,
+      localFrame,
+      media,
+      theme,
+      pitchSemitones,
+      sceneAlpha
+    );
+  }
 
   // 7. Global Progress Bar at bottom: 190 (y = 1730)
   const progY = VIDEO_HEIGHT - 190;

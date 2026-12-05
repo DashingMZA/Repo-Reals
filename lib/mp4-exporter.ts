@@ -4,6 +4,7 @@ import { RepoVideoProject } from './video-types';
 import {
   LoadedMedia,
   TimelinePlan,
+  TransitionEffectId,
   VIDEO_HEIGHT,
   VIDEO_WIDTH,
   renderVideoFrame,
@@ -133,6 +134,7 @@ export async function exportVideoWithWebCodecs(params: {
   media: LoadedMedia;
   themeId?: VideoThemeId;
   pitchSemitones?: number;
+  transitionEffect?: TransitionEffectId;
   voiceVolume?: number;
   musicBuffer?: AudioBuffer | null;
   musicVolume?: number;
@@ -148,6 +150,7 @@ export async function exportVideoWithWebCodecs(params: {
     media,
     themeId = 'teal',
     pitchSemitones = 0,
+    transitionEffect = 'fade',
     voiceVolume = 1,
     musicBuffer = null,
     musicVolume = 0.22,
@@ -278,7 +281,17 @@ export async function exportVideoWithWebCodecs(params: {
       }
       if (fatalEncoderError) throw fatalEncoderError;
 
-      renderVideoFrame(ctx, project, timeline, frame, channelName, media, themeId, pitchSemitones);
+      renderVideoFrame(
+        ctx,
+        project,
+        timeline,
+        frame,
+        channelName,
+        media,
+        themeId,
+        pitchSemitones,
+        transitionEffect
+      );
 
       const videoFrame = new VideoFrame(offscreen, {
         timestamp: Math.round((frame * 1_000_000) / FPS),
