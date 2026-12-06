@@ -7,6 +7,7 @@ import {
 } from './sendcms-preset';
 import { filterSfxCues, SfxCue } from './audio-engine';
 import { VideoTheme, VideoThemeId, getVideoTheme } from './video-themes';
+import { CaptionStyleConfig, DEFAULT_CAPTION_STYLE } from './auto-captioner';
 
 export type TransitionEffectId = 'fade' | 'slide' | 'zoom' | 'dissolve';
 
@@ -222,7 +223,8 @@ function renderSceneShellContent(
   pitchSemitones: number,
   sceneAlpha: number,
   translateX = 0,
-  scale = 1
+  scale = 1,
+  captionStyle: CaptionStyleConfig = DEFAULT_CAPTION_STYLE
 ): void {
   if (sceneAlpha <= 0.002) return;
 
@@ -677,29 +679,47 @@ function renderSceneShellContent(
   );
   if (activeChunk) {
     ctx.save();
-    ctx.font = '800 37px "Plus Jakarta Sans", sans-serif';
-    let subFontSize = 37;
-    while (ctx.measureText(activeChunk).width > VIDEO_WIDTH - 160 && subFontSize > 26) {
-      subFontSize -= 1;
-      ctx.font = `800 ${subFontSize}px "Plus Jakarta Sans", sans-serif`;
-    }
-    const textW = ctx.measureText(activeChunk).width;
-    const pillW = textW + 64;
-    const pillH = 88;
-    const pillX = (VIDEO_WIDTH - pillW) / 2;
-    const pillY = 1520;
+    const weight = captionStyle.fontWeight || '800';
+    let subFontSize = Math.max(24, Math.min(48, Math.round(captionStyle.fontSize || 37)));
+    ctx.font = `${weight} ${subFontSize}px "Plus Jakarta Sans", sans-serif`;
 
-    roundRectPath(ctx, pillX, pillY, pillW, pillH, 60);
+    const maxSingleWidth = VIDEO_WIDTH - 150;
+    let lines = wrapTextLines(ctx, activeChunk, maxSingleWidth);
+    while (lines.length > 2 && subFontSize > 24) {
+      subFontSize -= 2;
+      ctx.font = `${weight} ${subFontSize}px "Plus Jakarta Sans", sans-serif`;
+      lines = wrapTextLines(ctx, activeChunk, maxSingleWidth);
+    }
+    lines = lines.slice(0, 2);
+
+    const maxLineW = Math.max(
+      120,
+      ...lines.map((line) => ctx.measureText(line).width)
+    );
+    const lineHeight = Math.round(subFontSize * 1.24);
+    const pillW = Math.min(VIDEO_WIDTH - 80, maxLineW + 64);
+    const pillH = Math.max(76, lines.length * lineHeight + 36);
+    const pillX = (VIDEO_WIDTH - pillW) / 2;
+    const pillY = Math.round(1564 - pillH / 2);
+
+    roundRectPath(ctx, pillX, pillY, pillW, pillH, Math.min(60, pillH / 2));
     ctx.fillStyle = theme.subtitleBg;
     ctx.fill();
     ctx.strokeStyle = theme.subtitleBorder;
     ctx.lineWidth = 2;
     ctx.stroke();
 
-    ctx.fillStyle = theme.subtitleText;
+    const textColor =
+      captionStyle.color && captionStyle.color !== 'auto'
+        ? captionStyle.color
+        : theme.subtitleText;
+    ctx.fillStyle = textColor;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(activeChunk, VIDEO_WIDTH / 2, pillY + pillH / 2 + 1);
+    const firstLineY = pillY + pillH / 2 - ((lines.length - 1) * lineHeight) / 2 + 1;
+    lines.forEach((line, idx) => {
+      ctx.fillText(line, VIDEO_WIDTH / 2, firstLineY + idx * lineHeight);
+    });
     ctx.restore();
   }
 
@@ -726,7 +746,8 @@ export function renderVideoFrame(
   media: LoadedMedia,
   themeId: VideoThemeId = 'teal',
   pitchSemitones = 0,
-  transitionEffect: TransitionEffectId = 'fade'
+  transitionEffect: TransitionEffectId = 'fade',
+  captionStyle: CaptionStyleConfig = DEFAULT_CAPTION_STYLE
 ): void {
   const theme = getVideoTheme(themeId);
   const safeFrame = clamp(globalFrame, 0, Math.max(0, timeline.totalFrames - 1));
@@ -820,7 +841,10 @@ export function renderVideoFrame(
         media,
         theme,
         pitchSemitones,
-        clamp(1 - u)
+        clamp(1 - u),
+        0,
+        1,
+        captionStyle
       );
       if (nextTiming) {
         renderSceneShellContent(
@@ -831,7 +855,10 @@ export function renderVideoFrame(
           media,
           theme,
           pitchSemitones,
-          clamp(u)
+          clamp(u),
+          0,
+          1,
+          captionStyle
         );
       }
     } else if (inEnterWindow) {
@@ -847,7 +874,10 @@ export function renderVideoFrame(
           media,
           theme,
           pitchSemitones,
-          clamp(1 - u)
+          clamp(1 - u),
+          0,
+          1,
+          captionStyle
         );
       }
       renderSceneShellContent(
@@ -858,7 +888,10 @@ export function renderVideoFrame(
         media,
         theme,
         pitchSemitones,
-        clamp(u)
+        clamp(u),
+        0,
+        1,
+        captionStyle
       );
     } else {
       renderSceneShellContent(
@@ -869,7 +902,10 @@ export function renderVideoFrame(
         media,
         theme,
         pitchSemitones,
-        1
+        1,
+        0,
+        1,
+        captionStyle
       );
     }
   } else if (transitionEffect === 'slide') {
@@ -897,7 +933,8 @@ export function renderVideoFrame(
       pitchSemitones,
       alpha,
       translateX,
-      1
+      1,
+      captionStyle
     );
   } else if (transitionEffect === 'zoom') {
     const easedIn = easeOutCubic(inRaw);
@@ -919,7 +956,8 @@ export function renderVideoFrame(
       pitchSemitones,
       alpha,
       0,
-      scale
+      scale,
+      captionStyle
     );
   } else {
     // 'fade' (default)
@@ -932,7 +970,10 @@ export function renderVideoFrame(
       media,
       theme,
       pitchSemitones,
-      sceneAlpha
+      sceneAlpha,
+      0,
+      1,
+      captionStyle
     );
   }
 

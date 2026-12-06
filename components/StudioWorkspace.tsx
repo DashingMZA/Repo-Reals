@@ -15,14 +15,17 @@ import {
   Mic,
   Music,
   Palette,
+  Pause,
   Play,
   RefreshCw,
   RotateCcw,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Star,
   Terminal,
+  Type,
   Upload,
   Volume2,
   X,
@@ -36,10 +39,20 @@ import {
   VIDEO_TRANSITIONS,
   VIDEO_WIDTH,
   computeTimeline,
+  getActiveCaptionChunk,
   getPitchRate,
   renderVideoFrame,
 } from '@/lib/video-renderer';
 import { VIDEO_THEME_LIST, VideoThemeId } from '@/lib/video-themes';
+import {
+  CAPTION_COLOR_PRESETS,
+  CAPTION_WEIGHT_OPTIONS,
+  CaptionFontWeight,
+  CaptionStyleConfig,
+  DEFAULT_CAPTION_STYLE,
+  applyAutoFactCaptionsToProject,
+  formatGroundedFactsForScene,
+} from '@/lib/auto-captioner';
 import { decodeWavBase64, scheduleSfxAtTime } from '@/lib/audio-engine';
 import {
   BUILTIN_MUSIC_TRACKS,
@@ -52,6 +65,26 @@ import { ExportModalState, ExportVideoModal } from './ExportVideoModal';
 import { VideoPreviewStage } from './VideoPreviewStage';
 
 type WorkspaceTab = 'preview' | 'script' | 'facts' | 'setup';
+
+const AUTOSAVE_STORAGE_KEY = 'reporeel.studio.autosave.v1';
+const AUTOSAVE_INTERVAL_MS = 30_000;
+
+interface StudioAutosavePayload {
+  version: 1;
+  savedAt: number;
+  repoInput: string;
+  project: RepoVideoProject;
+  channelName: string;
+  voiceName: VoiceName;
+  pitchSemitones: number;
+  themeId: VideoThemeId;
+  transitionEffect: TransitionEffectId;
+  musicTrackId: MusicTrackId;
+  voiceVolume: number;
+  musicVolume: number;
+  duckMusic: boolean;
+  captionStyle: CaptionStyleConfig;
+}
 
 const VOICES: Array<{ id: VoiceName; tone: string }> = [
   { id: 'Kore', tone: 'Balanced' },
@@ -73,6 +106,7 @@ export function StudioWorkspace() {
   const [pitchSemitones, setPitchSemitones] = useState<number>(0);
   const [themeId, setThemeId] = useState<VideoThemeId>('teal');
   const [transitionEffect, setTransitionEffect] = useState<TransitionEffectId>('fade');
+  const [captionStyle, setCaptionStyle] = useState<CaptionStyleConfig>(DEFAULT_CAPTION_STYLE);
 
   // Background music & volume balance state
   const [musicTrackId, setMusicTrackId] = useState<MusicTrackId>('none');
@@ -106,6 +140,11 @@ export function StudioWorkspace() {
   // Playback state
   const [currentFrame, setCurrentFrame] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [segmentRange, setSegmentRange] = useState<{
+    sceneIndex: number;
+    endFrame: number;
+  } | null>(null);
+  const segmentRangeRef = useRef<{ sceneIndex: number; endFrame: number } | null>(null);
   const [playbackEpoch, setPlaybackEpoch] = useState(0);
   const [isMuted, setIsMuted] = useState(false);
 
@@ -138,6 +177,113 @@ export function StudioWorkspace() {
     }
   }, []);
 
+  useEffect(() => {
+    segmentRangeRef.current = segmentRange;
+  }, [segmentRange]);
+
+  // Restore auto-saved studio state once on mount (prevents data loss on accidental refresh)
+  const hasRestoredAutosaveRef = useRef(false);
+  useEffect(() => {
+    if (hasRestoredAutosaveRef.current) return;
+    hasRestoredAutosaveRef.current = true;
+    const timer = window.setTimeout(() => {
+      try {
+        const raw = window.localStorage.getItem(AUTOSAVE_STORAGE_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw) as Partial<StudioAutosavePayload>;
+        if (
+          parsed.version !== 1 ||
+          !parsed.project?.meta?.topicName ||
+          !Array.isArray(parsed.project.scenes) ||
+          parsed.project.scenes.length === 0
+        ) {
+          return;
+        }
+        setProject(parsed.project);
+        if (typeof parsed.repoInput === 'string' && parsed.repoInput.trim()) {
+          setRepoInput(parsed.repoInput);
+        }
+        if (typeof parsed.channelName === 'string') setChannelName(parsed.channelName);
+        if (parsed.voiceName) setVoiceName(parsed.voiceName);
+        if (typeof parsed.pitchSemitones === 'number') setPitchSemitones(parsed.pitchSemitones);
+        if (parsed.themeId) setThemeId(parsed.themeId);
+        if (parsed.transitionEffect) setTransitionEffect(parsed.transitionEffect);
+        if (parsed.musicTrackId && parsed.musicTrackId !== 'custom') {
+          setMusicTrackId(parsed.musicTrackId);
+        }
+        if (typeof parsed.voiceVolume === 'number') setVoiceVolume(parsed.voiceVolume);
+        if (typeof parsed.musicVolume === 'number') setMusicVolume(parsed.musicVolume);
+        if (typeof parsed.duckMusic === 'boolean') setDuckMusic(parsed.duckMusic);
+        if (parsed.captionStyle && typeof parsed.captionStyle.fontSize === 'number') {
+          setCaptionStyle({
+            fontSize: parsed.captionStyle.fontSize,
+            color: parsed.captionStyle.color || 'auto',
+            fontWeight: parsed.captionStyle.fontWeight || '800',
+          });
+        }
+      } catch {
+        // ignore corrupted localStorage snapshot
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const autosaveSnapshotRef = useRef<StudioAutosavePayload | null>(null);
+  useEffect(() => {
+    autosaveSnapshotRef.current = {
+      version: 1,
+      savedAt: Date.now(),
+      repoInput,
+      project,
+      channelName,
+      voiceName,
+      pitchSemitones,
+      themeId,
+      transitionEffect,
+      musicTrackId: musicTrackId === 'custom' ? 'none' : musicTrackId,
+      voiceVolume,
+      musicVolume,
+      duckMusic,
+      captionStyle,
+    };
+  }, [
+    repoInput,
+    project,
+    channelName,
+    voiceName,
+    pitchSemitones,
+    themeId,
+    transitionEffect,
+    musicTrackId,
+    voiceVolume,
+    musicVolume,
+    duckMusic,
+    captionStyle,
+  ]);
+
+  // Persist studio state to localStorage every 30 seconds (and on pagehide)
+  useEffect(() => {
+    const persistSnapshot = () => {
+      const payload = autosaveSnapshotRef.current;
+      if (!payload) return;
+      try {
+        window.localStorage.setItem(
+          AUTOSAVE_STORAGE_KEY,
+          JSON.stringify({ ...payload, savedAt: Date.now() })
+        );
+      } catch {
+        // ignore storage quota errors
+      }
+    };
+
+    const intervalId = window.setInterval(persistSnapshot, AUTOSAVE_INTERVAL_MS);
+    window.addEventListener('pagehide', persistSnapshot);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('pagehide', persistSnapshot);
+    };
+  }, []);
+
   const scenesRef = useRef(project.scenes);
   useEffect(() => {
     scenesRef.current = project.scenes;
@@ -160,11 +306,13 @@ export function StudioWorkspace() {
         if (savedCaptionTimings) {
           setProject((prev) => ({
             ...prev,
-            scenes: prev.scenes.map((s) =>
-              Array.isArray(savedCaptionTimings[s.id])
-                ? { ...s, captionTimings: savedCaptionTimings[s.id] }
-                : s
-            ),
+            scenes: prev.scenes.map((s) => {
+              const timings = savedCaptionTimings[s.id];
+              const chunkCount = s.caption.split('|').map((c) => c.trim()).filter(Boolean).length;
+              return Array.isArray(timings) && timings.length === chunkCount
+                ? { ...s, captionTimings: timings }
+                : s;
+            }),
           }));
         }
 
@@ -511,7 +659,7 @@ export function StudioWorkspace() {
   }, [timeline.totalFrames]);
 
   const schedulePlaybackFromFrame = useCallback(
-    async (startFrame: number, activeTimeline = timeline) => {
+    async (startFrame: number, activeTimeline = timeline, stopAtFrame?: number) => {
       stopActiveAudio();
       if (isMuted) {
         playAudioCtxAnchorRef.current = null;
@@ -535,6 +683,7 @@ export function StudioWorkspace() {
       activeNodesRef.current.push(voiceGain);
 
       const pitchRate = getPitchRate(pitchSemitones);
+      const maxFrame = typeof stopAtFrame === 'number' ? stopAtFrame : activeTimeline.totalFrames - 1;
 
       // Schedule each scene's voice right after its transition-in completes (voiceOffsetFrames)
       for (const st of activeTimeline.scenes) {
@@ -542,7 +691,7 @@ export function StudioWorkspace() {
         if (!buffer) continue;
         const voiceStartFrame = st.startFrame + st.voiceOffsetFrames;
         const voiceEndFrame = voiceStartFrame + st.speechFrames;
-        if (voiceEndFrame <= startFrame) continue;
+        if (voiceEndFrame <= startFrame || voiceStartFrame > maxFrame) continue;
 
         const offsetSec = Math.max(0, (startFrame - voiceStartFrame) / FPS) * pitchRate;
         const delaySec = Math.max(0, (voiceStartFrame - startFrame) / FPS);
@@ -554,6 +703,10 @@ export function StudioWorkspace() {
           }
           src.connect(voiceGain);
           src.start(now + delaySec, offsetSec);
+          if (typeof stopAtFrame === 'number') {
+            const boundStopSec = Math.max(0.05, (maxFrame - startFrame) / FPS + 0.05);
+            src.stop(now + boundStopSec);
+          }
           activeNodesRef.current.push(src);
         }
       }
@@ -579,13 +732,18 @@ export function StudioWorkspace() {
         musicGain.connect(masterGain);
         const musicOffsetSec = (startFrame / FPS) % Math.max(0.1, activeMusicBuf.duration);
         musicSrc.start(now, musicOffsetSec);
+        if (typeof stopAtFrame === 'number') {
+          const boundStopSec = Math.max(0.08, (maxFrame - startFrame) / FPS);
+          musicGain.gain.setTargetAtTime(0.0001, now + Math.max(0, boundStopSec - 0.2), 0.06);
+          musicSrc.stop(now + boundStopSec + 0.04);
+        }
         musicGainNodeRef.current = musicGain;
         activeNodesRef.current.push(musicSrc, musicGain);
       }
 
       // Schedule SFX cues
       for (const cue of activeTimeline.sfxCues) {
-        if (cue.frame < startFrame) continue;
+        if (cue.frame < startFrame || cue.frame > maxFrame) continue;
         const delaySec = (cue.frame - startFrame) / FPS;
         scheduleSfxAtTime(ctx, masterGain, cue.sound, now + delaySec, cue.gain);
       }
@@ -613,6 +771,10 @@ export function StudioWorkspace() {
       const anchor = playAudioCtxAnchorRef.current;
       const ctx = audioCtxRef.current;
       const totalFrames = totalFramesRef.current;
+      const activeSeg = segmentRangeRef.current;
+      const stopAtFrame = activeSeg
+        ? Math.min(totalFrames - 1, activeSeg.endFrame)
+        : totalFrames - 1;
 
       let nextFrame: number;
       if (anchor && ctx && ctx.state === 'running') {
@@ -623,9 +785,11 @@ export function StudioWorkspace() {
         nextFrame = Math.floor(playStartFrameRef.current + elapsedSec * FPS);
       }
 
-      if (nextFrame >= totalFrames - 1) {
-        setCurrentFrame(totalFrames - 1);
+      if (nextFrame >= stopAtFrame) {
+        setCurrentFrame(stopAtFrame);
         setIsPlaying(false);
+        setSegmentRange(null);
+        segmentRangeRef.current = null;
         playAudioCtxAnchorRef.current = null;
         stopActiveAudio();
         return;
@@ -642,11 +806,15 @@ export function StudioWorkspace() {
   const handleTogglePlay = async () => {
     if (isPlaying) {
       setIsPlaying(false);
+      setSegmentRange(null);
+      segmentRangeRef.current = null;
       playAudioCtxAnchorRef.current = null;
       stopActiveAudio();
       return;
     }
 
+    setSegmentRange(null);
+    segmentRangeRef.current = null;
     const startFrom = currentFrame >= timeline.totalFrames - 2 ? 0 : currentFrame;
     if (startFrom !== currentFrame) {
       setCurrentFrame(startFrom);
@@ -673,7 +841,50 @@ export function StudioWorkspace() {
     setIsPlaying(true);
   };
 
+  const handlePlaySegment = async (sceneIndex: number) => {
+    if (isPlaying && segmentRangeRef.current?.sceneIndex === sceneIndex) {
+      setIsPlaying(false);
+      setSegmentRange(null);
+      segmentRangeRef.current = null;
+      playAudioCtxAnchorRef.current = null;
+      stopActiveAudio();
+      return;
+    }
+
+    setIsPlaying(false);
+    playAudioCtxAnchorRef.current = null;
+    stopActiveAudio();
+
+    let updatedTimeline = timeline;
+    if (!audioBuffersRef.current[sceneIndex] && !ttsError) {
+      const synthResult = await synthesizeScenes([sceneIndex]);
+      if (synthResult) {
+        const durMap: Record<number, number> = { ...sceneAudioDurations };
+        for (const [k, buf] of Object.entries(synthResult.buffers)) {
+          durMap[Number(k)] = buf.duration;
+        }
+        updatedTimeline = computeTimeline(project, durMap, pitchSemitones);
+      }
+    }
+
+    const targetSt = updatedTimeline.scenes[sceneIndex] || updatedTimeline.scenes[0];
+    if (!targetSt) return;
+
+    const segStart = targetSt.startFrame;
+    const segEnd = targetSt.startFrame + targetSt.durationFrames - 1;
+    const nextSeg = { sceneIndex, endFrame: segEnd };
+    setSegmentRange(nextSeg);
+    segmentRangeRef.current = nextSeg;
+    setCurrentFrame(segStart);
+
+    await schedulePlaybackFromFrame(segStart, updatedTimeline, segEnd);
+    setPlaybackEpoch((e) => e + 1);
+    setIsPlaying(true);
+  };
+
   const handleSeekFrame = (frame: number) => {
+    setSegmentRange(null);
+    segmentRangeRef.current = null;
     setCurrentFrame(frame);
     if (isPlaying) {
       void schedulePlaybackFromFrame(frame).then(() => {
@@ -684,6 +895,8 @@ export function StudioWorkspace() {
 
   const handleReset = () => {
     setIsPlaying(false);
+    setSegmentRange(null);
+    segmentRangeRef.current = null;
     playAudioCtxAnchorRef.current = null;
     stopActiveAudio();
     setCurrentFrame(0);
@@ -696,7 +909,11 @@ export function StudioWorkspace() {
       playAudioCtxAnchorRef.current = null;
       stopActiveAudio();
     } else if (isPlaying) {
-      void schedulePlaybackFromFrame(currentFrame).then(() => {
+      void schedulePlaybackFromFrame(
+        currentFrame,
+        timeline,
+        segmentRangeRef.current?.endFrame
+      ).then(() => {
         setPlaybackEpoch((e) => e + 1);
       });
     }
@@ -1043,6 +1260,7 @@ export function StudioWorkspace() {
           themeId,
           pitchSemitones,
           transitionEffect,
+          captionStyle,
           voiceVolume,
           musicBuffer: activeMusicBuf,
           musicVolume,
@@ -1090,7 +1308,8 @@ export function StudioWorkspace() {
           mediaRef.current,
           themeId,
           pitchSemitones,
-          transitionEffect
+          transitionEffect,
+          captionStyle
         );
 
         const audioCtx = await ensureAudioContextReady();
@@ -1189,7 +1408,8 @@ export function StudioWorkspace() {
               mediaRef.current,
               themeId,
               pitchSemitones,
-              transitionEffect
+              transitionEffect,
+              captionStyle
             );
             const pct = Math.min(95, Math.max(1, Math.round(((frame + 1) / totalFrames) * 95)));
             const stageText = `Rendering frame ${frame + 1} of ${totalFrames} (${VIDEO_WIDTH}×${VIDEO_HEIGHT})...`;
@@ -1890,6 +2110,125 @@ export function StudioWorkspace() {
                     </div>
                   </div>
 
+                  {/* Auto-Captioning Engine & Overlay Font Settings */}
+                  <div className="flex flex-col gap-3 pt-2 border-t border-slate-800/80">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400">
+                        <Type className="w-3.5 h-3.5 text-teal-400" />
+                        <span>Auto-Captioning Engine &amp; Font Style</span>
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() => setProject((prev) => applyAutoFactCaptionsToProject(prev))}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-teal-300 transition-colors cursor-pointer"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        <span>Auto-Format Grounded Facts</span>
+                      </button>
+                    </div>
+
+                    <div className="bg-[#0B0F17] border border-slate-800 rounded-lg p-3 flex flex-col gap-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between text-xs">
+                            <label htmlFor="caption-font-size" className="text-slate-400">
+                              Overlay Font Size
+                            </label>
+                            <span className="font-mono tabular-nums text-teal-300">
+                              {captionStyle.fontSize}px
+                            </span>
+                          </div>
+                          <input
+                            id="caption-font-size"
+                            type="range"
+                            min={26}
+                            max={48}
+                            step={1}
+                            value={captionStyle.fontSize}
+                            onChange={(e) =>
+                              setCaptionStyle((prev) => ({
+                                ...prev,
+                                fontSize: Number(e.target.value),
+                              }))
+                            }
+                            className="w-full accent-teal-400 cursor-pointer h-1.5 bg-slate-800 rounded-lg"
+                          />
+                        </div>
+
+                        <div className="flex flex-col gap-1.5">
+                          <label htmlFor="caption-font-weight" className="text-xs text-slate-400">
+                            Overlay Font Weight
+                          </label>
+                          <select
+                            id="caption-font-weight"
+                            value={captionStyle.fontWeight}
+                            onChange={(e) =>
+                              setCaptionStyle((prev) => ({
+                                ...prev,
+                                fontWeight: e.target.value as CaptionFontWeight,
+                              }))
+                            }
+                            className="w-full px-2.5 py-1.5 bg-[#111827] border border-slate-700 rounded-md text-xs text-slate-100 focus:outline-none focus:border-teal-400/70 cursor-pointer"
+                          >
+                            {CAPTION_WEIGHT_OPTIONS.map((w) => (
+                              <option key={w.value} value={w.value}>
+                                {w.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-800/70">
+                        <span className="text-xs text-slate-400">Overlay Text Color</span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {CAPTION_COLOR_PRESETS.map((preset) => {
+                            const isSelected = captionStyle.color === preset.id;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                onClick={() =>
+                                  setCaptionStyle((prev) => ({ ...prev, color: preset.id }))
+                                }
+                                title={preset.label}
+                                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border text-[11px] font-medium transition-colors cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-slate-800 border-teal-400 text-white'
+                                    : 'bg-[#111827] border-slate-800 text-slate-300 hover:border-slate-700'
+                                }`}
+                              >
+                                <span
+                                  className="w-3 h-3 rounded-full border border-slate-700 shrink-0"
+                                  style={{ background: preset.swatch }}
+                                />
+                                <span>{preset.label}</span>
+                              </button>
+                            );
+                          })}
+                          <label
+                            title="Custom hex color"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-800 bg-[#111827] text-[11px] text-slate-300 cursor-pointer hover:border-slate-700"
+                          >
+                            <input
+                              type="color"
+                              aria-label="Custom caption color"
+                              value={
+                                captionStyle.color === 'auto' ? '#F8FAFC' : captionStyle.color
+                              }
+                              onChange={(e) =>
+                                setCaptionStyle((prev) => ({ ...prev, color: e.target.value }))
+                              }
+                              className="w-4 h-4 bg-transparent border-0 p-0 cursor-pointer"
+                            />
+                            <span>Custom</span>
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
                   <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pt-2 border-t border-slate-800/80">
                     <div className="flex flex-col gap-1 flex-1 sm:max-w-[200px]">
                       <label
@@ -1923,6 +2262,107 @@ export function StudioWorkspace() {
                   </div>
                 </div>
               </div>
+
+              {/* Dedicated Current Segment Preview Player */}
+              {(() => {
+                const segTiming =
+                  timeline.scenes.find(
+                    (s) => currentFrame >= s.startFrame && currentFrame < s.startFrame + s.durationFrames
+                  ) || timeline.scenes[0];
+                const segScene = project.scenes[segTiming.index];
+                const segLocalFrame = Math.max(0, currentFrame - segTiming.startFrame);
+                const segVoiceFrame = Math.max(0, segLocalFrame - segTiming.voiceOffsetFrames);
+                const segCaptionChunk = getActiveCaptionChunk(
+                  segScene.caption,
+                  segVoiceFrame,
+                  segTiming.speechFrames,
+                  segScene.captionTimings,
+                  pitchSemitones
+                );
+                const isThisSegPlaying =
+                  isPlaying && segmentRange?.sceneIndex === segTiming.index;
+
+                return (
+                  <div className="bg-[#111827] border border-teal-400/35 rounded-xl p-4 flex flex-col gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-xs font-semibold text-white truncate">
+                          Segment Preview Player · 0{segTiming.index + 1} {segScene.label}
+                        </span>
+                        <span className="font-mono text-[11px] tabular-nums text-slate-400 shrink-0">
+                          {(segLocalFrame / FPS).toFixed(1)}s /{' '}
+                          {(segTiming.durationFrames / FPS).toFixed(1)}s
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        {project.scenes.map((s, sIdx) => (
+                          <button
+                            key={s.id}
+                            type="button"
+                            onClick={() => handleSeekFrame(timeline.scenes[sIdx].startFrame)}
+                            className={`px-2 py-1 rounded text-[11px] font-mono font-semibold transition-colors cursor-pointer ${
+                              segTiming.index === sIdx
+                                ? 'bg-teal-400 text-slate-950'
+                                : 'bg-[#0B0F17] text-slate-400 hover:text-white border border-slate-800'
+                            }`}
+                          >
+                            0{sIdx + 1}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <input
+                      type="range"
+                      min={segTiming.startFrame}
+                      max={Math.max(
+                        segTiming.startFrame,
+                        segTiming.startFrame + segTiming.durationFrames - 1
+                      )}
+                      value={Math.min(
+                        segTiming.startFrame + segTiming.durationFrames - 1,
+                        Math.max(segTiming.startFrame, currentFrame)
+                      )}
+                      onChange={(e) => handleSeekFrame(Number(e.target.value))}
+                      aria-label="Current segment timeline scrubber"
+                      className="w-full accent-teal-400 cursor-pointer h-1.5 bg-slate-800 rounded-lg"
+                    />
+
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex-1 min-w-[200px] px-3 py-2 rounded-lg bg-[#0B0F17] border border-slate-800 flex items-center justify-center min-h-[42px]">
+                        <span
+                          className="text-center leading-snug"
+                          style={{
+                            fontSize: `${Math.max(12, Math.round(captionStyle.fontSize * 0.42))}px`,
+                            fontWeight: Number(captionStyle.fontWeight),
+                            color:
+                              captionStyle.color === 'auto' ? '#F8FAFC' : captionStyle.color,
+                          }}
+                        >
+                          {segCaptionChunk || segScene.title}
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => void handlePlaySegment(segTiming.index)}
+                        disabled={isGeneratingAudio || isExporting}
+                        className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-teal-400 text-slate-950 text-xs font-semibold hover:bg-teal-300 transition-colors disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        {isThisSegPlaying ? (
+                          <Pause className="w-3.5 h-3.5" />
+                        ) : (
+                          <Play className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {isThisSegPlaying ? 'Pause Segment' : 'Preview Segment'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* 6 Scene Cards */}
               <div className="flex flex-col gap-3">
@@ -1974,6 +2414,22 @@ export function StudioWorkspace() {
                           </span>
                           <button
                             type="button"
+                            onClick={() => void handlePlaySegment(idx)}
+                            disabled={isGeneratingAudio || isExporting}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-teal-400/40 bg-teal-950/30 text-teal-200 hover:bg-teal-950/60 transition-colors disabled:opacity-50 cursor-pointer"
+                          >
+                            {isPlaying && segmentRange?.sceneIndex === idx ? (
+                              <Pause className="w-3 h-3" />
+                            ) : (
+                              <Play className="w-3 h-3" />
+                            )}
+                            <span>
+                              {isPlaying && segmentRange?.sceneIndex === idx ? 'Pause' : 'Preview'}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
                             onClick={() => synthesizeScenes([idx], undefined, hasAudio)}
                             disabled={isGeneratingAudio}
                             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-700 text-slate-200 hover:bg-slate-800 transition-colors disabled:opacity-50 cursor-pointer"
@@ -2000,15 +2456,31 @@ export function StudioWorkspace() {
                         </div>
 
                         <div className="flex flex-col gap-1.5">
-                          <label className="text-xs text-slate-400 flex items-center justify-between">
+                          <label className="text-xs text-slate-400 flex items-center justify-between gap-2">
                             <span>Subtitle Chunks (`|` split)</span>
-                            <span
-                              className={`font-mono tabular-nums ${
-                                maxChunkLen > 45 ? 'text-amber-400' : 'text-slate-400'
-                              }`}
-                            >
-                              max {maxChunkLen}/45 chars
-                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateSceneField(
+                                    idx,
+                                    'caption',
+                                    formatGroundedFactsForScene(project, idx)
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 text-[11px] text-teal-300 hover:text-teal-200 cursor-pointer"
+                              >
+                                <Sparkles className="w-3 h-3" />
+                                <span>From Facts</span>
+                              </button>
+                              <span
+                                className={`font-mono tabular-nums ${
+                                  maxChunkLen > 45 ? 'text-amber-400' : 'text-slate-400'
+                                }`}
+                              >
+                                max {maxChunkLen}/45
+                              </span>
+                            </div>
                           </label>
                           <textarea
                             rows={3}
@@ -2193,9 +2665,12 @@ export function StudioWorkspace() {
             themeId={themeId}
             pitchSemitones={pitchSemitones}
             transitionEffect={transitionEffect}
+            captionStyle={captionStyle}
+            isSegmentPlayback={Boolean(segmentRange)}
             hasAllAudio={hasAllAudio}
             mediaVersion={mediaTick}
             onTogglePlay={handleTogglePlay}
+            onPlaySegment={handlePlaySegment}
             onSeekFrame={handleSeekFrame}
             onReset={handleReset}
             onToggleMute={handleToggleMute}

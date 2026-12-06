@@ -24,6 +24,7 @@ import {
 } from '@/lib/video-renderer';
 import { FPS } from '@/lib/sendcms-preset';
 import { VideoThemeId } from '@/lib/video-themes';
+import { CaptionStyleConfig } from '@/lib/auto-captioner';
 
 interface VideoPreviewStageProps {
   project: RepoVideoProject;
@@ -40,9 +41,12 @@ interface VideoPreviewStageProps {
   themeId: VideoThemeId;
   pitchSemitones: number;
   transitionEffect: TransitionEffectId;
+  captionStyle: CaptionStyleConfig;
+  isSegmentPlayback: boolean;
   hasAllAudio: boolean;
   mediaVersion: number;
   onTogglePlay: () => void;
+  onPlaySegment: (sceneIndex: number) => void;
   onSeekFrame: (frame: number) => void;
   onReset: () => void;
   onToggleMute: () => void;
@@ -65,9 +69,12 @@ export function VideoPreviewStage({
   themeId,
   pitchSemitones,
   transitionEffect,
+  captionStyle,
+  isSegmentPlayback,
   hasAllAudio,
   mediaVersion,
   onTogglePlay,
+  onPlaySegment,
   onSeekFrame,
   onReset,
   onToggleMute,
@@ -96,7 +103,8 @@ export function VideoPreviewStage({
       mediaRef.current,
       themeId,
       pitchSemitones,
-      transitionEffect
+      transitionEffect,
+      captionStyle
     );
   }, [
     project,
@@ -108,6 +116,7 @@ export function VideoPreviewStage({
     themeId,
     pitchSemitones,
     transitionEffect,
+    captionStyle,
   ]);
 
   useEffect(() => {
@@ -245,15 +254,42 @@ export function VideoPreviewStage({
 
         {/* Playback + Utility Icons */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-          <button
-            type="button"
-            onClick={onTogglePlay}
-            disabled={isGeneratingAudio || isExporting}
-            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-teal-400 text-slate-950 font-semibold text-xs hover:bg-teal-300 transition-colors disabled:opacity-50 whitespace-nowrap cursor-pointer min-h-[40px]"
-          >
-            {isPlaying ? <Pause className="w-4 h-4 shrink-0" /> : <Play className="w-4 h-4 shrink-0" />}
-            <span>{isPlaying ? 'Pause' : hasAllAudio ? 'Play Video' : 'Generate Voice & Play'}</span>
-          </button>
+          <div className="flex items-center gap-1.5 flex-1 min-w-0">
+            <button
+              type="button"
+              onClick={onTogglePlay}
+              disabled={isGeneratingAudio || isExporting}
+              className="flex-1 inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-teal-400 text-slate-950 font-semibold text-xs hover:bg-teal-300 transition-colors disabled:opacity-50 whitespace-nowrap cursor-pointer min-h-[40px]"
+            >
+              {isPlaying && !isSegmentPlayback ? (
+                <Pause className="w-4 h-4 shrink-0" />
+              ) : (
+                <Play className="w-4 h-4 shrink-0" />
+              )}
+              <span>
+                {isPlaying && !isSegmentPlayback
+                  ? 'Pause'
+                  : hasAllAudio
+                    ? 'Play Full'
+                    : 'Voice & Play'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onPlaySegment(activeScene?.index ?? 0)}
+              disabled={isGeneratingAudio || isExporting}
+              title="Watch only the current segment with synced audio & captions"
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-teal-400/50 bg-teal-950/30 text-teal-200 font-semibold text-xs hover:bg-teal-950/60 transition-colors disabled:opacity-50 whitespace-nowrap cursor-pointer min-h-[40px]"
+            >
+              {isPlaying && isSegmentPlayback ? (
+                <Pause className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Play className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>Seg 0{(activeScene?.index ?? 0) + 1}</span>
+            </button>
+          </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
             <button

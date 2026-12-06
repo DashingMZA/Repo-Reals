@@ -12,6 +12,7 @@ import {
 import { scheduleSfxAtTime } from './audio-engine';
 import { applyMusicDuckingEnvelope } from './music-engine';
 import { VideoThemeId } from './video-themes';
+import { CaptionStyleConfig, DEFAULT_CAPTION_STYLE } from './auto-captioner';
 
 export interface ExportProgressInfo {
   currentFrame: number;
@@ -135,6 +136,7 @@ export async function exportVideoWithWebCodecs(params: {
   themeId?: VideoThemeId;
   pitchSemitones?: number;
   transitionEffect?: TransitionEffectId;
+  captionStyle?: CaptionStyleConfig;
   voiceVolume?: number;
   musicBuffer?: AudioBuffer | null;
   musicVolume?: number;
@@ -151,6 +153,7 @@ export async function exportVideoWithWebCodecs(params: {
     themeId = 'teal',
     pitchSemitones = 0,
     transitionEffect = 'fade',
+    captionStyle = DEFAULT_CAPTION_STYLE,
     voiceVolume = 1,
     musicBuffer = null,
     musicVolume = 0.22,
@@ -290,7 +293,8 @@ export async function exportVideoWithWebCodecs(params: {
         media,
         themeId,
         pitchSemitones,
-        transitionEffect
+        transitionEffect,
+        captionStyle
       );
 
       const videoFrame = new VideoFrame(offscreen, {
